@@ -5,7 +5,10 @@
 #include <vulkan/vulkan.h>
 #include "vk_mem_alloc.h"
 
+#include <vector>
+
 #include "../gl/rwgl3.h"
+#include "../gl/rwgl3shader.h"
 #include "../gl/rwgl3plg.h"
 
 namespace rw {
@@ -30,15 +33,41 @@ enum ShaderId {
 	SH_NUM
 };
 
-struct Shader
+enum { VK_MAX_SHADERS = 128 };	// shader ids fit in 7 bits of the pipeline key
+
+// Uniforms of a runtime compiled (GL style) shader live in one block at set 0
+// binding UB_GENERIC; each entry is copied from the uniform registry by name.
+struct GenericEntry
+{
+	char name[32];
+	int32 reg;		// registry index, resolved lazily
+	uint32 offset;
+	uint32 count;		// array elements
+	uint32 stride;		// array stride in the block
+	uint32 elemSize;	// bytes per element
+};
+
+struct VkShaderData
 {
 	int32 id;
 	VkShaderModule vs, fs;
 	uint32 inputMask;	// vertex attribute locations read by the VS
-
-	void use(void);
+	int32 numTexStages;	// texture sets used (1: tex0, 2: tex0 and tex1)
+	bool generic;		// uniforms in the generic block
+	uint32 blockSize;
+	std::vector<GenericEntry> entries;
+	int32 resolvedUniforms;	// registry size the entries were resolved against
+	Shader *shader;
 };
-extern Shader *currentShader;
+VkShaderData *vkGetShaderData(int32 id);
+int32 vkAllocShaderId(VkShaderData *sd);
+void vkFreeShaderId(int32 id);
+void vkDestroyPipelinesOfShader(int32 id);
+void vkPackGenericUniforms(VkShaderData *sd, uint8 *dst);
+void vkResolveShaderUniforms(Shader *sh);
+void vkRegisterBuiltinUniforms(void);
+void vkShutdownShaderCompiler(void);
+
 extern Shader *im2dShader, *im3dShader;
 extern Shader *skinShader, *skinShader_noAT, *skinShader_fullLight, *skinShader_fullLight_noAT;
 extern Shader *envShader, *envShader_noAT, *envShader_fullLight, *envShader_fullLight_noAT;
@@ -57,7 +86,15 @@ struct VkRasterData
 	VkImage image;
 	VmaAllocation alloc;
 	VkImageView view;
+	VkFormat format;
 	int32 width, height, numLevels;
+	bool isDepth;		// ZBUFFER raster used as a depth target
+	bool renderable;	// can be a color target (camera textures)
+	// render target state
+	VkImageView rtView;	// identity swizzle view for the framebuffer
+	VkFramebuffer fb;
+	VkImageView fbDepth;	// depth view fb was made with
+	VkRasterData *ownDepth;	// depth when the camera has no z raster of the right size
 	VkImageLayout layout;	// layout after all recorded commands
 	bool pending;		// on the list to go to SHADER_READ_ONLY at submit
 	// descriptor sets (set 1/2: one combined image sampler) per sampler key
@@ -111,6 +148,8 @@ struct UniformBones
 };
 
 enum { UB_SCENE, UB_OBJECT, UB_DRAW, UB_BONES, UB_NUM };
+// set 0 has one more dynamic UBO: the generic block of runtime compiled shaders
+enum { UB_GENERIC = UB_NUM, UB_NUM_BINDINGS, VK_GENERIC_UBO_RANGE = 8192 };
 
 extern UniformScene uniformScene;
 extern UniformObject uniformObject;
@@ -133,7 +172,10 @@ struct VkGlobals
 	VkPipelineLayout pipeLayout;
 	VkDescriptorPool descPool;
 	VkPipelineCache pipeCache;
-	VkRenderPass renderPass;
+	VkRenderPass renderPass;	// swapchain passes
+	VkRenderPass targetPass;	// render to texture
+	VkSampleCountFlagBits samples;	// of the swapchain passes
+	VkPhysicalDeviceFeatures features;	// enabled
 
 	VkBuffer dummyVbuf;	// default values for missing vertex attributes
 	VmaAllocation dummyValloc;
@@ -144,11 +186,20 @@ VkCommandBuffer vkGetUploadCmd(void);
 bool vkBeginRendering(void);	// begin render pass if needed; false if we can't draw
 VkCommandBuffer vkGetDrawCmd(void);
 void vkFlushUploadsAndWait(void);
-void *vkRingAlloc(uint32 size, uint32 align, VkBuffer *buf, VkDeviceSize *offset);
+void *vkRingAlloc(uint32 size, uint32 align, VkBuffer *buf, VkDeviceSize *offset, uint32 reserve = 0);
 
 void vkDeferDestroyBuffer(VkBuffer buf, VmaAllocation alloc);
 void vkDeferDestroyImage(VkImage img, VkImageView view, VmaAllocation alloc);
 void vkDeferFreeSet(VkDescriptorSet set);
+void vkDeferDestroyFramebuffer(VkFramebuffer fb);
+void vkDeferDestroyView(VkImageView view);
+VkCommandBuffer vkGetTransferCmd(bool *isMain);
+bool vkRenderingToTarget(void);
+VkRasterData *vkCreateDepthRaster(int32 width, int32 height);
+void vkForgetTarget(VkRasterData *vr);
+void vkReadFramebuffer(uint8 *rgb, int32 width, int32 height);
+int32 vkGetFramebufferWidth(void);
+int32 vkGetFramebufferHeight(void);
 
 // image layout tracking for textures
 void vkTransitionForUpload(VkCommandBuffer cmd, VkRasterData *vr);

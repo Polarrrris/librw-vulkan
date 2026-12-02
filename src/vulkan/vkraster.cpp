@@ -4,6 +4,7 @@
 #include <string.h>
 #include <assert.h>
 #include <vector>
+#include <unordered_map>
 
 #include "../rwbase.h"
 #include "../rwerror.h"
@@ -26,6 +27,13 @@ int32 nativeRasterOffset;
 // Everything is stored as RGBA8, like the GL3 backend does on GLES.
 // Locked level data is 4 bytes per pixel.
 
+// natras->internalFormat holds the VkFormat of compressed rasters, 0 otherwise
+static int32
+minDimension(Raster *raster)
+{
+	return GETGL3RASTEREXT(raster)->isCompressed ? 4 : 1;
+}
+
 static uint32
 getLevelSize(Raster *raster, int32 level)
 {
@@ -33,12 +41,13 @@ getLevelSize(Raster *raster, int32 level)
 	int w = raster->originalWidth;
 	int h = raster->originalHeight;
 	int s = raster->originalStride;
+	int minDim = minDimension(raster);
 	for(i = 0; i < level; i++){
-		if(w > 1){
+		if(w > minDim){
 			w /= 2;
 			s /= 2;
 		}
-		if(h > 1)
+		if(h > minDim)
 			h /= 2;
 	}
 	return s*h;
@@ -48,8 +57,8 @@ getLevelSize(Raster *raster, int32 level)
  * Samplers
  */
 
-// key: filter | addrU<<4 | addrV<<8
-static VkSampler samplers[16*16*16];
+// key: filter | addrU<<4 | addrV<<8 | maxAniso<<12, plus a bit for mipmapped images
+static std::unordered_map<uint32, VkSampler> samplers;
 
 static VkSampler
 getSampler(uint32 key, bool mip)
@@ -57,12 +66,11 @@ getSampler(uint32 key, bool mip)
 	uint32 filter = key & 0xF;
 	uint32 addrU = (key>>4) & 0xF;
 	uint32 addrV = (key>>8) & 0xF;
-	key |= mip ? 0x1000 : 0;	// separate entries for mipmapped textures
-	uint32 idx = (key & 0xFFF) | 0;
-	static VkSampler mipSamplers[16*16*16];
-	VkSampler *slot = mip ? &mipSamplers[idx] : &samplers[idx];
-	if(*slot)
-		return *slot;
+	uint32 aniso = (key>>12) & 0x1F;
+	uint32 fullKey = key | (mip ? 0x80000000u : 0);
+	auto it = samplers.find(fullKey);
+	if(it != samplers.end())
+		return it->second;
 
 	static const VkSamplerAddressMode addrMap[] = {
 		VK_SAMPLER_ADDRESS_MODE_REPEAT,	// GL default
@@ -94,19 +102,23 @@ getSampler(uint32 key, bool mip)
 		sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
 		sci.maxLod = 0.0f;
 	}
-	VKCHECK(vkCreateSampler(vkGlobals.device, &sci, nil, slot));
-	return *slot;
+	if(aniso > 1 && vkGlobals.features.samplerAnisotropy){
+		sci.anisotropyEnable = VK_TRUE;
+		float m = vkGlobals.props.limits.maxSamplerAnisotropy;
+		sci.maxAnisotropy = aniso < m ? aniso : m;
+	}
+	VkSampler smp;
+	VKCHECK(vkCreateSampler(vkGlobals.device, &sci, nil, &smp));
+	samplers[fullKey] = smp;
+	return smp;
 }
 
 void
 vkDestroySamplers(void)
 {
-	for(int i = 0; i < 16*16*16; i++)
-		if(samplers[i]){
-			vkDestroySampler(vkGlobals.device, samplers[i], nil);
-			samplers[i] = VK_NULL_HANDLE;
-		}
-	// mip samplers leak at shutdown; harmless
+	for(auto &kv : samplers)
+		vkDestroySampler(vkGlobals.device, kv.second, nil);
+	samplers.clear();
 }
 
 /*
@@ -114,25 +126,30 @@ vkDestroySamplers(void)
  */
 
 static VkRasterData*
-createImage(int32 width, int32 height, int32 numLevels)
+createImage(int32 width, int32 height, int32 numLevels, bool opaque = false,
+	VkFormat format = VK_FORMAT_R8G8B8A8_UNORM, bool renderable = false)
 {
 	VkRasterData *vr = rwNewT(VkRasterData, 1, MEMDUR_EVENT | ID_DRIVER);
 	memset(vr, 0, sizeof(*vr));
 	vr->width = width;
 	vr->height = height;
 	vr->numLevels = numLevels;
+	vr->format = format;
+	vr->renderable = renderable;
 	vr->layout = VK_IMAGE_LAYOUT_UNDEFINED;
 
 	VkImageCreateInfo ici = {};
 	ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
 	ici.imageType = VK_IMAGE_TYPE_2D;
-	ici.format = VK_FORMAT_R8G8B8A8_UNORM;
+	ici.format = format;
 	ici.extent = { (uint32)width, (uint32)height, 1 };
 	ici.mipLevels = numLevels;
 	ici.arrayLayers = 1;
 	ici.samples = VK_SAMPLE_COUNT_1_BIT;
 	ici.tiling = VK_IMAGE_TILING_OPTIMAL;
 	ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+	if(renderable)
+		ici.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
 	VmaAllocationCreateInfo aci = {};
 	aci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
 	VKCHECK(vmaCreateImage(vkGlobals.allocator, &ici, &aci, &vr->image, &vr->alloc, nil));
@@ -141,7 +158,9 @@ createImage(int32 width, int32 height, int32 numLevels)
 	vci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
 	vci.image = vr->image;
 	vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
-	vci.format = VK_FORMAT_R8G8B8A8_UNORM;
+	vci.format = format;
+	if(opaque)	// like GL_RGB textures: alpha reads as 1
+		vci.components.a = VK_COMPONENT_SWIZZLE_ONE;
 	vci.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, (uint32)numLevels, 0, 1 };
 	VKCHECK(vkCreateImageView(vkGlobals.device, &vci, nil, &vr->view));
 
@@ -153,6 +172,7 @@ createImage(int32 width, int32 height, int32 numLevels)
 static void
 destroyImage(VkRasterData *vr)
 {
+	vkForgetTarget(vr);
 	vkRemovePending(vr);
 	for(int i = 0; i < vr->numSets; i++)
 		vkDeferFreeSet(vr->sets[i]);
@@ -217,7 +237,7 @@ vkGetRasterSet(Raster *raster, uint32 key)
 static VkRasterData *whiteTex;
 static VkDescriptorSet whiteSet;
 
-static void uploadLevel(VkRasterData *vr, int32 level, int32 w, int32 h, uint8 *pixels);
+static void uploadLevel(VkRasterData *vr, int32 level, int32 w, int32 h, uint8 *pixels, uint32 size = 0);
 
 void
 vkCreateWhiteTexture(void)
@@ -263,10 +283,22 @@ vkGetWhiteSet(void)
 	return whiteSet;
 }
 
+// extent of a mip level in the image (RW keeps compressed levels at least 4x4)
 static void
-uploadLevel(VkRasterData *vr, int32 level, int32 w, int32 h, uint8 *pixels)
+levelExtent(VkRasterData *vr, int32 level, int32 *w, int32 *h)
 {
-	uint32 size = w*h*4;
+	int32 lw = vr->width >> level, lh = vr->height >> level;
+	if(lw < 1) lw = 1;
+	if(lh < 1) lh = 1;
+	if(*w > lw) *w = lw;
+	if(*h > lh) *h = lh;
+}
+
+static void
+uploadLevel(VkRasterData *vr, int32 level, int32 w, int32 h, uint8 *pixels, uint32 size)
+{
+	if(size == 0)
+		size = w*h*4;
 	VkBufferCreateInfo bci = {};
 	bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
 	bci.size = size;
@@ -281,6 +313,7 @@ uploadLevel(VkRasterData *vr, int32 level, int32 w, int32 h, uint8 *pixels)
 	memcpy(ai.pMappedData, pixels, size);
 	vmaFlushAllocation(vkGlobals.allocator, alloc, 0, VK_WHOLE_SIZE);
 
+	levelExtent(vr, level, &w, &h);
 	VkCommandBuffer cmd = vkGetUploadCmd();
 	vkTransitionForUpload(cmd, vr);
 	VkBufferImageCopy c = {};
@@ -330,11 +363,13 @@ generateMipmaps(VkRasterData *vr)
 	}
 }
 
-// synchronous readback, slow
+// synchronous readback, slow. Copies in the main command buffer when it is recording
+// so what was drawn into (or blitted to) the image this frame is included.
 static void
-readbackLevel(VkRasterData *vr, int32 level, int32 w, int32 h, uint8 *dst)
+readbackLevel(VkRasterData *vr, int32 level, int32 w, int32 h, uint8 *dst, uint32 size = 0)
 {
-	uint32 size = w*h*4;
+	if(size == 0)
+		size = w*h*4;
 	VkBufferCreateInfo bci = {};
 	bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
 	bci.size = size;
@@ -347,12 +382,20 @@ readbackLevel(VkRasterData *vr, int32 level, int32 w, int32 h, uint8 *dst)
 	VmaAllocationInfo ai;
 	VKCHECK(vmaCreateBuffer(vkGlobals.allocator, &bci, &aci, &buf, &alloc, &ai));
 
-	VkCommandBuffer cmd = vkGetUploadCmd();
+	bool main;
+	VkCommandBuffer cmd;
+	if(vr->pending){
+		// uploaded this frame: everything happens in the upload cmd
+		cmd = vkGetUploadCmd();
+		main = false;
+	}else
+		cmd = vkGetTransferCmd(&main);
+	VkImageLayout old = vr->pending ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL : vr->layout;
 	VkImageMemoryBarrier b = {};
 	b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-	b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
+	b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
 	b.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-	b.oldLayout = vr->layout;
+	b.oldLayout = old;
 	b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
 	b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
@@ -360,17 +403,25 @@ readbackLevel(VkRasterData *vr, int32 level, int32 w, int32 h, uint8 *dst)
 	b.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, (uint32)vr->numLevels, 0, 1 };
 	vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
 		0, 0, nil, 0, nil, 1, &b);
+	levelExtent(vr, level, &w, &h);
 	VkBufferImageCopy c = {};
 	c.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, (uint32)level, 0, 1 };
 	c.imageExtent = { (uint32)w, (uint32)h, 1 };
 	vkCmdCopyImageToBuffer(cmd, vr->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buf, 1, &c);
-	vr->layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-	// put it on the pending list to go back to SHADER_READ
-	if(!vr->pending){
+	if(main){
+		// straight back to sampling
+		b.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+		b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+		b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+		b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+		vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+			0, 0, nil, 0, nil, 1, &b);
+		vr->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+	}else{
+		// goes back to SHADER_READ with the pending transitions at submit
 		vr->layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
 		vkTransitionForUpload(cmd, vr);
-	}else
-		vkTransitionForUpload(cmd, vr);
+	}
 
 	vkFlushUploadsAndWait();
 	vmaInvalidateAllocation(vkGlobals.allocator, alloc, 0, VK_WHOLE_SIZE);
@@ -438,6 +489,40 @@ rasterCreateTexture(Raster *raster)
 	return raster;
 }
 
+// Render target, and target of rasterRenderFast (framebuffer copies).
+static Raster*
+rasterCreateCameraTexture(Raster *raster)
+{
+	if(raster->format & (Raster::PAL4 | Raster::PAL8)){
+		RWERROR((ERR_NOTEXTURE));
+		return nil;
+	}
+	Gl3Raster *natras = GETGL3RASTEREXT(raster);
+	switch(raster->format & 0xF00){
+	case Raster::C8888:
+	case Raster::C1555:
+		natras->hasAlpha = 1;
+		break;
+	case Raster::C888:
+	default:
+		natras->hasAlpha = 0;
+		break;
+	}
+	natras->internalFormat = 0;
+	natras->format = 0;
+	natras->type = 0;
+	natras->bpp = 4;
+	raster->stride = raster->width*natras->bpp;
+	natras->autogenMipmap = 0;
+	natras->vk = createImage(raster->width, raster->height, 1, !natras->hasAlpha,
+		VK_FORMAT_R8G8B8A8_UNORM, true);
+	natras->filterMode = 0;
+	natras->addressU = 0;
+	natras->addressV = 0;
+	natras->maxAnisotropy = 1;
+	return raster;
+}
+
 static Raster*
 rasterCreateCamera(Raster *raster)
 {
@@ -475,11 +560,11 @@ rasterCreate(Raster *raster)
 		ret = rasterCreateTexture(raster);
 		break;
 	case Raster::CAMERATEXTURE:
-		// TODO: render targets. a plain texture for now
-		ret = rasterCreateTexture(raster);
+		ret = rasterCreateCameraTexture(raster);
 		break;
 	case Raster::ZBUFFER:
-		// the main camera's depth buffer belongs to the swapchain
+		// the main camera's depth buffer belongs to the swapchain;
+		// a depth image is only made when it's used for render to texture
 		natras->vk = nil;
 		break;
 	case Raster::CAMERA:
@@ -513,11 +598,11 @@ rasterLock(Raster *raster, int32 level, int32 lockMode)
 	case Raster::TEXTURE:
 	case Raster::CAMERATEXTURE:
 		for(i = 0; i < level; i++){
-			if(raster->width > 1){
+			if(raster->width > minDimension(raster)){
 				raster->width /= 2;
 				raster->stride /= 2;
 			}
-			if(raster->height > 1)
+			if(raster->height > minDimension(raster))
 				raster->height /= 2;
 		}
 
@@ -528,7 +613,8 @@ rasterLock(Raster *raster, int32 level, int32 lockMode)
 
 		if(lockMode & Raster::LOCKREAD || !(lockMode & Raster::LOCKNOFETCH)){
 			if(natras->vk)
-				readbackLevel(natras->vk, level, raster->width, raster->height, px);
+				readbackLevel(natras->vk, level, raster->width, raster->height, px,
+					natras->isCompressed ? allocSz : 0);
 			else
 				memset(px, 0, allocSz);
 		}
@@ -539,11 +625,13 @@ rasterLock(Raster *raster, int32 level, int32 lockMode)
 	case Raster::CAMERA:
 		if(lockMode & Raster::PRIVATELOCK_WRITE)
 			assert(0 && "can't lock framebuffer for writing");
-		// TODO: read back the framebuffer
+		raster->width = vkGetFramebufferWidth();
+		raster->height = vkGetFramebufferHeight();
 		raster->stride = raster->width*natras->bpp;
+		assert(natras->bpp == 3);
 		allocSz = raster->height*raster->stride;
 		px = (uint8*)rwMalloc(allocSz, MEMDUR_EVENT | ID_DRIVER);
-		memset(px, 0, allocSz);
+		vkReadFramebuffer(px, raster->width, raster->height);
 		assert(raster->pixels == nil);
 		raster->pixels = px;
 		raster->privateFlags = lockMode;
@@ -569,8 +657,9 @@ rasterUnlock(Raster *raster, int32 level)
 	case Raster::TEXTURE:
 	case Raster::CAMERATEXTURE:
 		if(raster->privateFlags & Raster::LOCKWRITE && natras->vk){
-			uploadLevel(natras->vk, level, raster->width, raster->height, raster->pixels);
-			if(level == 0 && natras->autogenMipmap)
+			uploadLevel(natras->vk, level, raster->width, raster->height, raster->pixels,
+				natras->isCompressed ? getLevelSize(raster, level) : 0);
+			if(level == 0 && natras->autogenMipmap && !natras->isCompressed)
 				generateMipmaps(natras->vk);
 		}
 		break;
@@ -776,8 +865,53 @@ rasterToImage(Raster *raster)
 void
 allocateDXT(Raster *raster, int32 dxt, int32 numLevels, bool32 hasAlpha)
 {
-	// gl3Caps.dxtSupported is false, nobody should get here
-	assert(0 && "DXT not supported on Vulkan yet");
+	assert(raster->type == Raster::TEXTURE);
+	assert(gl3Caps.dxtSupported);
+
+	Gl3Raster *natras = GETGL3RASTEREXT(raster);
+	VkFormat fmt;
+	switch(dxt){
+	case 1:
+		fmt = hasAlpha ? VK_FORMAT_BC1_RGBA_UNORM_BLOCK : VK_FORMAT_BC1_RGB_UNORM_BLOCK;
+		// bogus, but stride*height should be the size of the image
+		// 4x4 in 8 bytes
+		raster->stride = raster->width/2;
+		break;
+	case 3:
+		fmt = VK_FORMAT_BC2_UNORM_BLOCK;
+		raster->stride = raster->width;
+		break;
+	case 5:
+		fmt = VK_FORMAT_BC3_UNORM_BLOCK;
+		raster->stride = raster->width;
+		break;
+	default:
+		assert(0 && "invalid DXT format");
+		return;
+	}
+	natras->internalFormat = fmt;
+	natras->format = 0;
+	natras->type = 0;
+	natras->hasAlpha = hasAlpha;
+	natras->bpp = 2;
+	raster->depth = 16;
+
+	natras->isCompressed = 1;
+	natras->numLevels = 1;
+	if(raster->format & Raster::MIPMAP)
+		natras->numLevels = numLevels;
+	natras->autogenMipmap = (raster->format & (Raster::MIPMAP|Raster::AUTOMIPMAP)) == (Raster::MIPMAP|Raster::AUTOMIPMAP);
+	if(natras->autogenMipmap)
+		natras->numLevels = 1;	// can't generate compressed levels
+
+	// compressed images need dimensions in whole blocks for the mip chain
+	natras->vk = createImage(raster->width, raster->height, natras->numLevels, false, fmt);
+	natras->filterMode = 0;
+	natras->addressU = 0;
+	natras->addressV = 0;
+	natras->maxAnisotropy = 1;
+
+	raster->originalStride = raster->stride;
 }
 
 static void*
@@ -849,16 +983,25 @@ readNativeTexture(Stream *stream)
 	int32 subplatform = stream->readI32();
 	int32 flags = stream->readI32();
 	int32 compression = stream->readI32();
-	(void)compression;
 
-	// only uncompressed GLES-style (RGBA8) data
-	if(subplatform != gl3Caps.gles || (flags & 2)){
+	// we store GLES-style (RGBA8) data
+	if(subplatform != gl3Caps.gles){
 		tex->destroy();
 		RWERROR((ERR_PLATFORM, platform));
 		return nil;
 	}
 
-	Raster *raster = Raster::create(width, height, depth, format | Raster::TEXTURE, PLATFORM_GL3);
+	Raster *raster;
+	if(flags & 2){
+		if(!gl3Caps.dxtSupported){
+			tex->destroy();
+			RWERROR((ERR_FORMAT_UNSUPPORTED));
+			return nil;
+		}
+		raster = Raster::create(width, height, depth, format | Raster::TEXTURE | Raster::DONTALLOCATE, PLATFORM_GL3);
+		allocateDXT(raster, compression, numLevels, flags & 1);
+	}else
+		raster = Raster::create(width, height, depth, format | Raster::TEXTURE, PLATFORM_GL3);
 	assert(raster);
 	tex->raster = raster;
 
@@ -895,11 +1038,21 @@ writeNativeTexture(Texture *tex, Stream *stream)
 	stream->writeI32(numLevels);
 
 	int32 flags = 0;
+	int32 compression = 0;
 	if(natras->hasAlpha)
 		flags |= 1;
+	if(natras->isCompressed){
+		flags |= 2;
+		switch(natras->internalFormat){
+		case VK_FORMAT_BC1_RGB_UNORM_BLOCK:
+		case VK_FORMAT_BC1_RGBA_UNORM_BLOCK: compression = 1; break;
+		case VK_FORMAT_BC2_UNORM_BLOCK: compression = 3; break;
+		case VK_FORMAT_BC3_UNORM_BLOCK: compression = 5; break;
+		}
+	}
 	stream->writeI32(gl3Caps.gles);
 	stream->writeI32(flags);
-	stream->writeI32(0);
+	stream->writeI32(compression);
 
 	uint32 size;
 	uint8 *data;

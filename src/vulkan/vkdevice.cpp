@@ -113,12 +113,13 @@ struct RingChunk
 
 struct Garbage
 {
-	enum { BUFFER, IMAGE, SET } type;
+	enum { BUFFER, IMAGE, SET, FRAMEBUFFER, VIEW } type;
 	VkBuffer buf;
 	VkImage img;
 	VkImageView view;
 	VmaAllocation alloc;
 	VkDescriptorSet set;
+	VkFramebuffer fb;
 };
 
 struct Frame
@@ -139,8 +140,18 @@ static int curFrame;
 static int lastSubmitted = -1;
 static bool frameActive;	// curFrame waited on and reset
 static bool uploadRecording;
-static bool rendering;		// main cmd recording, render pass begun
+static bool cmdRecording;	// main cmd begun
+static bool swapAcquired;	// swapchain image acquired this frame
+static bool acquireWaited;	// a submit already waited on the acquire semaphore
+static bool swapPassBegun;	// swapchain pass begun this frame; later begins load
+static bool passActive;		// a render pass is open on the main cmd
+static VkRasterData *passTarget;	// raster rendered to by the open pass, nil: swapchain
+static VkRasterData *passDepth;
+static VkRasterData *wantTarget;	// where draws go (camera's frame buffer), nil: swapchain
+static VkRasterData *wantDepth;
 static bool swapchainBroken;
+static Rect swapRect;		// viewport of the last camera on the swapchain
+static bool haveSwapRect;
 
 static std::vector<VkRasterData*> pendingImages;
 
@@ -155,10 +166,31 @@ static VkFramebuffer framebuffers[VK_MAX_SWAPIMAGES];
 static VkSemaphore renderSems[VK_MAX_SWAPIMAGES];
 static uint32 curImage;
 static VkFormat depthFormat;
+static VkImageAspectFlags
+depthAspect(void)
+{
+	bool stencil = depthFormat == VK_FORMAT_D24_UNORM_S8_UINT ||
+		depthFormat == VK_FORMAT_D32_SFLOAT_S8_UINT || depthFormat == VK_FORMAT_D16_UNORM_S8_UINT;
+	return VK_IMAGE_ASPECT_DEPTH_BIT | (stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
+}
 static VkImage depthImage;
 static VmaAllocation depthAlloc;
 static VkImageView depthView;
 static bool wantVsync = true, haveVsync = true;
+// Render pass variants, all compatible with vkGlobals.renderPass (clear, depth not stored).
+// Copying the framebuffer mid-frame (rasterRenderFast) ends the pass and resumes with rpLoad;
+// depth is only stored when the previous frame needed a break, to save bandwidth on Mali.
+static VkRenderPass rpClearStore, rpLoad;
+static VkRenderPass rpTarget;	// render to texture (RGBA8 + depth, load/store)
+static bool canCopyFb;		// swapchain images usable as blit source
+static bool canReadFb;		// swapchain images usable as copy source
+// multisampling of the swapchain passes
+static uint32 wantSamples = 1;
+static VkSampleCountFlagBits msaaSamples = VK_SAMPLE_COUNT_1_BIT;
+static VkImage msaaImage;
+static VmaAllocation msaaAlloc;
+static VkImageView msaaView;
+static bool breakThisFrame, breakLastFrame;
 
 static void
 freeGarbage(Frame *f)
@@ -174,6 +206,12 @@ freeGarbage(Frame *f)
 			break;
 		case Garbage::SET:
 			vkFreeDescriptorSets(vkGlobals.device, vkGlobals.descPool, 1, &g.set);
+			break;
+		case Garbage::FRAMEBUFFER:
+			vkDestroyFramebuffer(vkGlobals.device, g.fb, nil);
+			break;
+		case Garbage::VIEW:
+			vkDestroyImageView(vkGlobals.device, g.view, nil);
 			break;
 		}
 	}
@@ -214,6 +252,26 @@ vkDeferDestroyImage(VkImage img, VkImageView view, VmaAllocation alloc)
 }
 
 void
+vkDeferDestroyFramebuffer(VkFramebuffer fb)
+{
+	if(fb == VK_NULL_HANDLE) return;
+	Garbage g = {};
+	g.type = Garbage::FRAMEBUFFER;
+	g.fb = fb;
+	garbageFrame()->garbage.push_back(g);
+}
+
+void
+vkDeferDestroyView(VkImageView view)
+{
+	if(view == VK_NULL_HANDLE) return;
+	Garbage g = {};
+	g.type = Garbage::VIEW;
+	g.view = view;
+	garbageFrame()->garbage.push_back(g);
+}
+
+void
 vkDeferFreeSet(VkDescriptorSet set)
 {
 	if(set == VK_NULL_HANDLE) return;
@@ -226,13 +284,13 @@ vkDeferFreeSet(VkDescriptorSet set)
 static void
 uboSetWrite(RingChunk *c)
 {
-	static const uint32 sizes[UB_NUM] = {
+	static const uint32 sizes[UB_NUM_BINDINGS] = {
 		sizeof(UniformScene), sizeof(UniformObject),
-		sizeof(UniformDraw), sizeof(UniformBones)
+		sizeof(UniformDraw), sizeof(UniformBones), VK_GENERIC_UBO_RANGE
 	};
-	VkDescriptorBufferInfo bi[UB_NUM];
-	VkWriteDescriptorSet w[UB_NUM];
-	for(int i = 0; i < UB_NUM; i++){
+	VkDescriptorBufferInfo bi[UB_NUM_BINDINGS];
+	VkWriteDescriptorSet w[UB_NUM_BINDINGS];
+	for(int i = 0; i < UB_NUM_BINDINGS; i++){
 		bi[i].buffer = c->buf;
 		bi[i].offset = 0;
 		bi[i].range = sizes[i];
@@ -244,7 +302,7 @@ uboSetWrite(RingChunk *c)
 		w[i].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
 		w[i].pBufferInfo = &bi[i];
 	}
-	vkUpdateDescriptorSets(vkGlobals.device, UB_NUM, w, 0, nil);
+	vkUpdateDescriptorSets(vkGlobals.device, UB_NUM_BINDINGS, w, 0, nil);
 }
 
 static void
@@ -291,7 +349,13 @@ beginFrameSlot(void)
 		addRingChunk(f);
 	frameActive = true;
 	uploadRecording = false;
-	rendering = false;
+	cmdRecording = false;
+	swapAcquired = false;
+	acquireWaited = false;
+	swapPassBegun = false;
+	passActive = false;
+	passTarget = nil;
+	passDepth = nil;
 }
 
 static void
@@ -301,6 +365,16 @@ beginCmd(VkCommandBuffer cmd)
 	bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
 	bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 	VKCHECK(vkBeginCommandBuffer(cmd, &bi));
+}
+
+static void
+ensureCmd(void)
+{
+	beginFrameSlot();
+	if(!cmdRecording){
+		beginCmd(frames[curFrame].cmd);
+		cmdRecording = true;
+	}
 }
 
 VkCommandBuffer
@@ -322,13 +396,15 @@ vkGetDrawCmd(void)
 }
 
 void*
-vkRingAlloc(uint32 size, uint32 align, VkBuffer *buf, VkDeviceSize *offset)
+vkRingAlloc(uint32 size, uint32 align, VkBuffer *buf, VkDeviceSize *offset, uint32 reserve)
 {
 	beginFrameSlot();
 	Frame *f = &frames[curFrame];
 	assert(size <= RING_CHUNK_SIZE);
+	// reserve: the space a descriptor's range covers from here on
+	uint32 need = reserve > size ? reserve : size;
 	uint32 off = (f->ringOffset + align-1) & ~(align-1);
-	if(off + size > RING_CHUNK_SIZE){
+	if(off + need > RING_CHUNK_SIZE){
 		// next chunk. this needs a rebind of set 0 since it points to the buffer
 		f->curChunk++;
 		if(f->curChunk >= (int)f->chunks.size())
@@ -418,9 +494,30 @@ flushPendingImages(VkCommandBuffer cmd)
 		VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nil, 0, nil, bs.size(), bs.data());
 }
 
-// Submit whatever is recorded for this slot. Main cmd only if rendering.
+static void finishTarget(VkCommandBuffer cmd, VkRasterData *vr);
+
+// End the open render pass. A swapchain pass that ends before the frame is done
+// has to be resumed with a load pass, so the next frame keeps depth for that.
 static void
-submitFrame(bool present)
+endPass(bool final)
+{
+	if(!passActive) return;
+	VkCommandBuffer cmd = frames[curFrame].cmd;
+	vkCmdEndRenderPass(cmd);
+	if(passTarget)
+		finishTarget(cmd, passTarget);
+	else if(!final)
+		breakThisFrame = true;
+	passActive = false;
+	passTarget = nil;
+	passDepth = nil;
+}
+
+// Submit what is recorded for this slot. At the end of a frame this presents and
+// moves to the next slot; otherwise it waits for the GPU and recording continues
+// in the same slot (the command buffers are reset when begun again).
+static void
+submitCmds(bool endOfFrame, bool present)
 {
 	Frame *f = &frames[curFrame];
 	VkCommandBuffer cmds[2];
@@ -433,21 +530,26 @@ submitFrame(bool present)
 		cmds[numCmds++] = up;
 		uploadRecording = false;
 	}
-	if(rendering){
-		vkCmdEndRenderPass(f->cmd);
+	if(cmdRecording){
+		endPass(endOfFrame);
 		VKCHECK(vkEndCommandBuffer(f->cmd));
 		cmds[numCmds++] = f->cmd;
+		cmdRecording = false;
 	}
 
+	bool doPresent = endOfFrame && present && swapAcquired;
 	VkSubmitInfo si = {};
 	si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
 	si.commandBufferCount = numCmds;
 	si.pCommandBuffers = cmds;
-	VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-	if(rendering){
+	VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+	if(swapAcquired && !acquireWaited){
 		si.waitSemaphoreCount = 1;
 		si.pWaitSemaphores = &f->acquireSem;
 		si.pWaitDstStageMask = &waitStage;
+		acquireWaited = true;
+	}
+	if(doPresent){
 		si.signalSemaphoreCount = 1;
 		si.pSignalSemaphores = &renderSems[curImage];
 	}
@@ -455,7 +557,9 @@ submitFrame(bool present)
 	VKCHECK(vkQueueSubmit(vkGlobals.queue, 1, &si, f->fence));
 	f->submitted = true;
 
-	if(rendering && present){
+	if(doPresent){
+		breakLastFrame = breakThisFrame;
+		breakThisFrame = false;
 		VkPresentInfoKHR pi = {};
 		pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
 		pi.waitSemaphoreCount = 1;
@@ -470,24 +574,45 @@ submitFrame(bool present)
 			vkFail("vkQueuePresentKHR", r, __FILE__, __LINE__);
 	}
 
-	rendering = false;
-	frameActive = false;
-	lastSubmitted = curFrame;
-	curFrame = (curFrame+1) % VK_NUM_FRAMES;
+	if(endOfFrame){
+		frameActive = false;
+		lastSubmitted = curFrame;
+		curFrame = (curFrame+1) % VK_NUM_FRAMES;
+	}else{
+		VKCHECK(vkWaitForFences(vkGlobals.device, 1, &f->fence, VK_TRUE, UINT64_MAX));
+		f->submitted = false;
+	}
 }
 
+static void
+submitFrame(bool present)
+{
+	submitCmds(true, present);
+}
+
+// Make everything recorded so far happen, e.g. before reading back.
+// Rendering continues afterwards (render passes are resumed).
 void
 vkFlushUploadsAndWait(void)
 {
 	if(!frameActive)
 		return;
-	if(rendering){
-		// can't split a frame, just wait for everything after it
-		// TODO: this would need the render pass restarted
-		return;
+	submitCmds(false, false);
+}
+
+// Command buffer for copies that must see what was drawn so far:
+// the main one (outside a render pass) if it is recording, else the upload one.
+VkCommandBuffer
+vkGetTransferCmd(bool *isMain)
+{
+	beginFrameSlot();
+	if(cmdRecording){
+		endPass(false);
+		*isMain = true;
+		return frames[curFrame].cmd;
 	}
-	submitFrame(false);
-	VKCHECK(vkDeviceWaitIdle(vkGlobals.device));
+	*isMain = false;
+	return vkGetUploadCmd();
 }
 
 /*
@@ -506,6 +631,11 @@ destroySwapchainResources(void)
 		vkDestroyImageView(vkGlobals.device, depthView, nil);
 		vmaDestroyImage(vkGlobals.allocator, depthImage, depthAlloc);
 		depthView = VK_NULL_HANDLE;
+	}
+	if(msaaView){
+		vkDestroyImageView(vkGlobals.device, msaaView, nil);
+		vmaDestroyImage(vkGlobals.allocator, msaaImage, msaaAlloc);
+		msaaView = VK_NULL_HANDLE;
 	}
 }
 
@@ -552,7 +682,19 @@ createSwapchain(void)
 	sci.imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
 	sci.imageExtent = ext;
 	sci.imageArrayLayers = 1;
-	sci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+	sci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+	canReadFb = !!(caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+	if(canReadFb)
+		sci.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+	{
+		VkFormatProperties fp;
+		vkGetPhysicalDeviceFormatProperties(vkGlobals.physDevice, swapFormat, &fp);
+		canCopyFb = canReadFb && (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT);
+		if(!canCopyFb){
+			static bool warned;
+			if(!warned){ fprintf(stderr, "librw vulkan: can't blit from swapchain, no framebuffer copies\n"); warned = true; }
+		}
+	}
 	sci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
 	sci.preTransform = (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) ?
 		VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR : caps.currentTransform;
@@ -580,9 +722,9 @@ createSwapchain(void)
 	ici.extent = { ext.width, ext.height, 1 };
 	ici.mipLevels = 1;
 	ici.arrayLayers = 1;
-	ici.samples = VK_SAMPLE_COUNT_1_BIT;
+	ici.samples = msaaSamples;
 	ici.tiling = VK_IMAGE_TILING_OPTIMAL;
-	ici.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
+	ici.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
 	VmaAllocationCreateInfo aci = {};
 	aci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
 	VKCHECK(vmaCreateImage(vkGlobals.allocator, &ici, &aci, &depthImage, &depthAlloc, nil));
@@ -591,10 +733,18 @@ createSwapchain(void)
 	vci.image = depthImage;
 	vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
 	vci.format = depthFormat;
-	bool hasStencil = depthFormat == VK_FORMAT_D24_UNORM_S8_UINT ||
-		depthFormat == VK_FORMAT_D32_SFLOAT_S8_UINT || depthFormat == VK_FORMAT_D16_UNORM_S8_UINT;
-	vci.subresourceRange = { VK_IMAGE_ASPECT_DEPTH_BIT | (hasStencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u), 0, 1, 0, 1 };
+	vci.subresourceRange = { depthAspect(), 0, 1, 0, 1 };
 	VKCHECK(vkCreateImageView(vkGlobals.device, &vci, nil, &depthView));
+
+	if(msaaSamples != VK_SAMPLE_COUNT_1_BIT){
+		ici.format = swapFormat;
+		ici.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+		VKCHECK(vmaCreateImage(vkGlobals.allocator, &ici, &aci, &msaaImage, &msaaAlloc, nil));
+		vci.image = msaaImage;
+		vci.format = swapFormat;
+		vci.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+		VKCHECK(vkCreateImageView(vkGlobals.device, &vci, nil, &msaaView));
+	}
 
 	for(uint32 i = 0; i < numSwapImages; i++){
 		vci.image = swapImages[i];
@@ -602,11 +752,15 @@ createSwapchain(void)
 		vci.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
 		VKCHECK(vkCreateImageView(vkGlobals.device, &vci, nil, &swapViews[i]));
 
-		VkImageView atts[2] = { swapViews[i], depthView };
+		VkImageView atts[3] = { swapViews[i], depthView, VK_NULL_HANDLE };
+		if(msaaView){
+			atts[0] = msaaView;
+			atts[2] = swapViews[i];
+		}
 		VkFramebufferCreateInfo fci = {};
 		fci.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
 		fci.renderPass = vkGlobals.renderPass;
-		fci.attachmentCount = 2;
+		fci.attachmentCount = msaaView ? 3 : 2;
 		fci.pAttachments = atts;
 		fci.width = ext.width;
 		fci.height = ext.height;
@@ -629,69 +783,116 @@ recreateSwapchain(void)
 	return createSwapchain();
 }
 
-static void
-createRenderPass(void)
+// Swapchain passes: color (the swapchain image, or the multisample image resolved
+// into it), depth. Target passes render to an RGBA8 texture and its depth.
+// All variants of one kind are compatible, so pipelines only depend on the kind.
+static VkRenderPass
+makeRenderPass(bool target, bool load, bool store)
 {
-	VkAttachmentDescription att[2] = {};
-	att[0].format = swapFormat;
-	att[0].samples = VK_SAMPLE_COUNT_1_BIT;
-	att[0].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-	att[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+	VkSampleCountFlagBits samples = target ? VK_SAMPLE_COUNT_1_BIT : msaaSamples;
+	bool msaa = samples != VK_SAMPLE_COUNT_1_BIT;
+	VkAttachmentDescription att[3] = {};
+	att[0].format = target ? VK_FORMAT_R8G8B8A8_UNORM : swapFormat;
+	att[0].samples = samples;
+	att[0].loadOp = load ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
+	att[0].storeOp = msaa && !store ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE;
 	att[0].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
 	att[0].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-	att[0].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-	att[0].finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+	if(target){
+		att[0].initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+		att[0].finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+	}else if(msaa){
+		att[0].initialLayout = load ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
+		att[0].finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+	}else{
+		att[0].initialLayout = load ? VK_IMAGE_LAYOUT_PRESENT_SRC_KHR : VK_IMAGE_LAYOUT_UNDEFINED;
+		att[0].finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+	}
 	att[1].format = depthFormat;
-	att[1].samples = VK_SAMPLE_COUNT_1_BIT;
-	att[1].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-	att[1].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-	att[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-	att[1].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-	att[1].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	att[1].samples = samples;
+	att[1].loadOp = load ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
+	att[1].storeOp = store ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
+	att[1].stencilLoadOp = att[1].loadOp;
+	att[1].stencilStoreOp = att[1].storeOp;
+	att[1].initialLayout = load ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
 	att[1].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+	// resolve target, completely overwritten
+	att[2].format = swapFormat;
+	att[2].samples = VK_SAMPLE_COUNT_1_BIT;
+	att[2].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+	att[2].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+	att[2].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+	att[2].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+	att[2].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	att[2].finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
 
 	VkAttachmentReference cref = { 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
 	VkAttachmentReference dref = { 1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL };
+	VkAttachmentReference rref = { 2, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
 	VkSubpassDescription sub = {};
 	sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
 	sub.colorAttachmentCount = 1;
 	sub.pColorAttachments = &cref;
+	sub.pResolveAttachments = msaa ? &rref : nil;
 	sub.pDepthStencilAttachment = &dref;
 
 	VkSubpassDependency dep = {};
 	dep.srcSubpass = VK_SUBPASS_EXTERNAL;
 	dep.dstSubpass = 0;
-	dep.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT;
-	dep.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT;
-	dep.srcAccessMask = 0;
+	dep.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+		VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+	dep.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+		VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+	dep.srcAccessMask = load ? VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT : 0;
 	dep.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+	if(load)
+		dep.dstAccessMask |= VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
 
 	VkRenderPassCreateInfo rpci = {};
 	rpci.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
-	rpci.attachmentCount = 2;
+	rpci.attachmentCount = msaa ? 3 : 2;
 	rpci.pAttachments = att;
 	rpci.subpassCount = 1;
 	rpci.pSubpasses = &sub;
 	rpci.dependencyCount = 1;
 	rpci.pDependencies = &dep;
-	VKCHECK(vkCreateRenderPass(vkGlobals.device, &rpci, nil, &vkGlobals.renderPass));
+	VkRenderPass rp;
+	VKCHECK(vkCreateRenderPass(vkGlobals.device, &rpci, nil, &rp));
+	return rp;
+}
+
+static void
+createRenderPass(void)
+{
+	vkGlobals.renderPass = makeRenderPass(false, false, false);
+	rpClearStore = makeRenderPass(false, false, true);
+	rpLoad = makeRenderPass(false, true, true);
+	rpTarget = makeRenderPass(true, true, true);
+	vkGlobals.targetPass = rpTarget;
+	vkGlobals.samples = msaaSamples;
+}
+
+static void
+destroyRenderPasses(void)
+{
+	vkDestroyRenderPass(vkGlobals.device, vkGlobals.renderPass, nil);
+	vkDestroyRenderPass(vkGlobals.device, rpClearStore, nil);
+	vkDestroyRenderPass(vkGlobals.device, rpLoad, nil);
+	vkDestroyRenderPass(vkGlobals.device, rpTarget, nil);
 }
 
 void vkResetDrawState(void);	// vkdraw.cpp
 void vkSetViewportRect(int x, int y, int w, int h);	// vkdraw.cpp
 
-bool
-vkBeginRendering(void)
-{
-	if(rendering)
-		return true;
-	beginFrameSlot();
-	Frame *f = &frames[curFrame];
+bool vkRenderingToTarget(void) { return passTarget != nil; }
 
+static bool
+acquireImage(void)
+{
+	Frame *f = &frames[curFrame];
 	if(swapchainBroken || haveVsync != wantVsync)
 		if(!recreateSwapchain())
 			return false;
-
 	VkResult r;
 	for(;;){
 		r = vkAcquireNextImageKHR(vkGlobals.device, swapchain, UINT64_MAX, f->acquireSem, VK_NULL_HANDLE, &curImage);
@@ -706,21 +907,201 @@ vkBeginRendering(void)
 			vkFail("vkAcquireNextImageKHR", r, __FILE__, __LINE__);
 		break;
 	}
+	swapAcquired = true;
+	return true;
+}
 
-	beginCmd(f->cmd);
-	VkClearValue clear[2];
+/*
+ * Render targets
+ */
+
+static VkRasterData*
+createDepthTarget(int32 width, int32 height)
+{
+	VkRasterData *vr = rwNewT(VkRasterData, 1, MEMDUR_EVENT | ID_DRIVER);
+	memset(vr, 0, sizeof(*vr));
+	vr->width = width;
+	vr->height = height;
+	vr->numLevels = 1;
+	vr->isDepth = true;
+	vr->layout = VK_IMAGE_LAYOUT_UNDEFINED;
+	VkImageCreateInfo ici = {};
+	ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+	ici.imageType = VK_IMAGE_TYPE_2D;
+	ici.format = depthFormat;
+	ici.extent = { (uint32)width, (uint32)height, 1 };
+	ici.mipLevels = 1;
+	ici.arrayLayers = 1;
+	ici.samples = VK_SAMPLE_COUNT_1_BIT;
+	ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+	ici.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+	VmaAllocationCreateInfo aci = {};
+	aci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+	VKCHECK(vmaCreateImage(vkGlobals.allocator, &ici, &aci, &vr->image, &vr->alloc, nil));
+	VkImageViewCreateInfo vci = {};
+	vci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+	vci.image = vr->image;
+	vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+	vci.format = depthFormat;
+	vci.subresourceRange = { depthAspect(), 0, 1, 0, 1 };
+	VKCHECK(vkCreateImageView(vkGlobals.device, &vci, nil, &vr->view));
+	return vr;
+}
+
+VkRasterData*
+vkCreateDepthRaster(int32 width, int32 height)
+{
+	return createDepthTarget(width, height);
+}
+
+void
+vkForgetTarget(VkRasterData *vr)
+{
+	if(passActive && (passTarget == vr || passDepth == vr))
+		endPass(false);
+	if(wantTarget == vr || wantDepth == vr){
+		wantTarget = nil;
+		wantDepth = nil;
+	}
+	if(vr->fb) vkDeferDestroyFramebuffer(vr->fb);
+	if(vr->rtView) vkDeferDestroyView(vr->rtView);
+	vr->fb = VK_NULL_HANDLE;
+	vr->rtView = VK_NULL_HANDLE;
+	if(vr->ownDepth){
+		VkRasterData *d = vr->ownDepth;
+		vkDeferDestroyImage(d->image, d->view, d->alloc);
+		rwFree(d);
+		vr->ownDepth = nil;
+	}
+}
+
+static void
+beginTarget(VkCommandBuffer cmd, VkRasterData *vr, VkRasterData *depth, VkRenderPassBeginInfo *rbi)
+{
+	if(depth == nil){
+		if(vr->ownDepth == nil)
+			vr->ownDepth = createDepthTarget(vr->width, vr->height);
+		depth = vr->ownDepth;
+	}
+	if(vr->rtView == VK_NULL_HANDLE){
+		// attachments need an identity swizzle
+		VkImageViewCreateInfo vci = {};
+		vci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+		vci.image = vr->image;
+		vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+		vci.format = VK_FORMAT_R8G8B8A8_UNORM;
+		vci.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+		VKCHECK(vkCreateImageView(vkGlobals.device, &vci, nil, &vr->rtView));
+	}
+	if(vr->fb == VK_NULL_HANDLE || vr->fbDepth != depth->view){
+		if(vr->fb) vkDeferDestroyFramebuffer(vr->fb);
+		VkImageView atts[2] = { vr->rtView, depth->view };
+		VkFramebufferCreateInfo fci = {};
+		fci.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+		fci.renderPass = rpTarget;
+		fci.attachmentCount = 2;
+		fci.pAttachments = atts;
+		fci.width = vr->width;
+		fci.height = vr->height;
+		fci.layers = 1;
+		VKCHECK(vkCreateFramebuffer(vkGlobals.device, &fci, nil, &vr->fb));
+		vr->fbDepth = depth->view;
+	}
+
+	VkImageMemoryBarrier b[2] = {};
+	uint32 nb = 0;
+	b[nb].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+	b[nb].srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+	b[nb].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+	// a pending image is made SHADER_READ by the upload cmd, which runs before this one
+	b[nb].oldLayout = vr->pending ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : vr->layout;
+	b[nb].newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+	b[nb].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	b[nb].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	b[nb].image = vr->image;
+	b[nb].subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, (uint32)vr->numLevels, 0, 1 };
+	nb++;
+	if(depth->layout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL){
+		b[nb] = b[0];
+		b[nb].srcAccessMask = 0;
+		b[nb].dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+		b[nb].oldLayout = depth->layout;
+		b[nb].newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+		b[nb].image = depth->image;
+		b[nb].subresourceRange = { depthAspect(), 0, 1, 0, 1 };
+		nb++;
+		depth->layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+	}
+	vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT |
+		VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+		VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT,
+		0, 0, nil, 0, nil, nb, b);
+	if(!vr->pending)
+		vr->layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+
+	rbi->renderPass = rpTarget;
+	rbi->framebuffer = vr->fb;
+	rbi->renderArea.extent = { (uint32)vr->width, (uint32)vr->height };
+	rbi->clearValueCount = 0;
+	passDepth = depth == vr->ownDepth ? nil : depth;
+}
+
+static void
+finishTarget(VkCommandBuffer cmd, VkRasterData *vr)
+{
+	VkImageMemoryBarrier b = {};
+	b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+	b.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+	b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+	b.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+	b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+	b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	b.image = vr->image;
+	b.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, (uint32)vr->numLevels, 0, 1 };
+	vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+		VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+		0, 0, nil, 0, nil, 1, &b);
+	if(!vr->pending)
+		vr->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+}
+
+// Make sure a render pass for the current target is open.
+bool
+vkBeginRendering(void)
+{
+	if(passActive && passTarget == wantTarget && passDepth == wantDepth)
+		return true;
+	beginFrameSlot();
+	if(wantTarget == nil && !swapAcquired)
+		if(!acquireImage())
+			return false;
+	ensureCmd();
+	endPass(false);
+	VkCommandBuffer cmd = frames[curFrame].cmd;
+
+	VkClearValue clear[3];
 	clear[0].color = { { 0.0f, 0.0f, 0.0f, 1.0f } };
 	clear[1].depthStencil = { 1.0f, 0 };
+	clear[2].color = clear[0].color;
 	VkRenderPassBeginInfo rbi = {};
 	rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
-	rbi.renderPass = vkGlobals.renderPass;
-	rbi.framebuffer = framebuffers[curImage];
-	rbi.renderArea.extent = swapExtent;
-	rbi.clearValueCount = 2;
-	rbi.pClearValues = clear;
-	vkCmdBeginRenderPass(f->cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
-	rendering = true;
+	if(wantTarget == nil){
+		rbi.renderPass = swapPassBegun ? rpLoad : breakLastFrame ? rpClearStore : vkGlobals.renderPass;
+		rbi.framebuffer = framebuffers[curImage];
+		rbi.renderArea.extent = swapExtent;
+		rbi.clearValueCount = msaaView ? 3 : 2;
+		rbi.pClearValues = clear;
+		swapPassBegun = true;
+		passDepth = nil;
+	}else
+		beginTarget(cmd, wantTarget, wantDepth, &rbi);
+	vkCmdBeginRenderPass(cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+	passActive = true;
+	passTarget = wantTarget;
 	vkResetDrawState();
+	if(passTarget == nil && haveSwapRect)
+		vkSetViewportRect(swapRect.x, swapRect.y, swapRect.w, swapRect.h);
 	return true;
 }
 
@@ -754,37 +1135,86 @@ getFramebufferRect(Raster *frameBuffer)
 	return r;
 }
 
+// color and depth target of a camera, nil color for the swapchain
+static void clearCameraPass(Camera *cam, RGBA *col, uint32 mode);
+
+static void
+cameraTarget(Camera *cam, VkRasterData **target, VkRasterData **depth)
+{
+	Raster *fbuf = cam->frameBuffer->parent;
+	*target = nil;
+	*depth = nil;
+	if(fbuf->type == Raster::CAMERA)
+		return;
+	VkRasterData *vr = GETGL3RASTEREXT(fbuf)->vk;
+	if(vr == nil || vr->isDepth || !vr->renderable){
+		static bool warned;
+		if(!warned){ fprintf(stderr, "librw vulkan: can't render to raster type %d\n", fbuf->type); warned = true; }
+		return;
+	}
+	*target = vr;
+	// the camera's z raster if it fits
+	Raster *z = cam->zBuffer ? cam->zBuffer->parent : nil;
+	if(z && z->type == Raster::ZBUFFER &&
+	   z->width == fbuf->width && z->height == fbuf->height){
+		Gl3Raster *zras = GETGL3RASTEREXT(z);
+		if(zras->vk == nil)
+			zras->vk = createDepthTarget(z->width, z->height);
+		*depth = zras->vk;
+	}
+}
+
 static void
 beginUpdate(Camera *cam)
 {
 	beginUpdateMatrices(cam);
-	Raster *fbuf = cam->frameBuffer->parent;
-	if(fbuf->type != Raster::CAMERA){
-		// TODO: render to texture
-		static bool warned;
-		if(!warned){ fprintf(stderr, "librw vulkan: render to texture not implemented yet\n"); warned = true; }
-	}
+	cameraTarget(cam, &wantTarget, &wantDepth);
 	if(!vkBeginRendering())
 		return;
 	Rect r = getFramebufferRect(cam->frameBuffer);
 	vkSetViewportRect(r.x, r.y, r.w, r.h);
+	if(wantTarget == nil){
+		swapRect = r;
+		haveSwapRect = true;
+	}
 }
 
 static void
 endUpdate(Camera *cam)
 {
+	// finish a texture so it can be sampled; later draws go to the swapchain
+	if(wantTarget){
+		if(passActive && passTarget == wantTarget)
+			endPass(false);
+		wantTarget = nil;
+		wantDepth = nil;
+	}
 }
 
 static void
 clearCamera(Camera *cam, RGBA *col, uint32 mode)
 {
-	if(!vkBeginRendering())
-		return;
+	// clears the camera's own framebuffer, which needn't be the one being rendered to
+	// (cameras are often cleared before BeginUpdate)
+	VkRasterData *prevTarget = wantTarget, *prevDepth = wantDepth;
+	cameraTarget(cam, &wantTarget, &wantDepth);
+	bool ok = vkBeginRendering();
+	if(ok)
+		clearCameraPass(cam, col, mode);
+	wantTarget = prevTarget;
+	wantDepth = prevDepth;
+}
+
+static void
+clearCameraPass(Camera *cam, RGBA *col, uint32 mode)
+{
+	int32 maxW = passTarget ? passTarget->width : swapExtent.width;
+	int32 maxH = passTarget ? passTarget->height : swapExtent.height;
 	Rect r = getFramebufferRect(cam->frameBuffer);
 	if(r.x < 0) { r.w += r.x; r.x = 0; }
 	if(r.y < 0) { r.h += r.y; r.y = 0; }
-	if(r.x + r.w > (int)swapExtent.width) r.w = swapExtent.width - r.x;
-	if(r.y + r.h > (int)swapExtent.height) r.h = swapExtent.height - r.y;
+	if(r.x + r.w > maxW) r.w = maxW - r.x;
+	if(r.y + r.h > maxH) r.h = maxH - r.y;
 	if(r.w <= 0 || r.h <= 0)
 		return;
 
@@ -801,9 +1231,7 @@ clearCamera(Camera *cam, RGBA *col, uint32 mode)
 	VkImageAspectFlags ds = 0;
 	if(mode & Camera::CLEARZ)
 		ds |= VK_IMAGE_ASPECT_DEPTH_BIT;
-	if((mode & Camera::CLEARSTENCIL) &&
-	   (depthFormat == VK_FORMAT_D24_UNORM_S8_UINT || depthFormat == VK_FORMAT_D32_SFLOAT_S8_UINT ||
-	    depthFormat == VK_FORMAT_D16_UNORM_S8_UINT))
+	if((mode & Camera::CLEARSTENCIL) && (depthAspect() & VK_IMAGE_ASPECT_STENCIL_BIT))
 		ds |= VK_IMAGE_ASPECT_STENCIL_BIT;
 	if(ds){
 		ca[n].aspectMask = ds;
@@ -821,21 +1249,220 @@ clearCamera(Camera *cam, RGBA *col, uint32 mode)
 	vkCmdClearAttachments(frames[curFrame].cmd, n, ca, 1, &cr);
 }
 
+// debugging: RW_VK_DUMP=n,m,... writes the framebuffer of those frames to vkdump-n.ppm
+static void
+debugDump(void)
+{
+	static const char *spec = getenv("RW_VK_DUMP");
+	static int32 frame;
+	frame++;
+	if(spec == nil)
+		return;
+	char num[16];
+	snprintf(num, sizeof(num), "%d", frame);
+	const char *p = spec;
+	bool want = false;
+	while(p && *p){
+		if(strncmp(p, num, strlen(num)) == 0 && (p[strlen(num)] == ',' || p[strlen(num)] == '\0'))
+			want = true;
+		p = strchr(p, ',');
+		if(p) p++;
+	}
+	if(!want)
+		return;
+	int32 w = swapExtent.width, h = swapExtent.height;
+	uint8 *rgb = (uint8*)malloc(w*h*3);
+	vkReadFramebuffer(rgb, w, h);
+	char name[64];
+	snprintf(name, sizeof(name), "vkdump-%d.ppm", frame);
+	FILE *f = fopen(name, "wb");
+	if(f){
+		fprintf(f, "P6\n%d %d\n255\n", w, h);
+		for(int32 y = h-1; y >= 0; y--)	// readback is bottom-up
+			fwrite(rgb + y*w*3, 1, w*3, f);
+		fclose(f);
+	}
+	free(rgb);
+}
+
 static void
 showRaster(Raster *raster, uint32 flags)
 {
 	wantVsync = !!(flags & Raster::FLIPWAITVSYNCH);
 	if(!frameActive)
 		return;
+	debugDump();
 	submitFrame(true);
 }
 
+// Swapchain image as transfer source, outside of a render pass. Returns false if there's nothing.
+static bool
+beginSwapRead(VkCommandBuffer *pcmd)
+{
+	if(!swapAcquired){
+		// nothing drawn this frame: start the pass so there is an image
+		if(wantTarget || !vkBeginRendering())
+			return false;
+	}
+	ensureCmd();
+	endPass(false);
+	VkCommandBuffer cmd = frames[curFrame].cmd;
+	VkImageMemoryBarrier b = {};
+	b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+	b.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+	b.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+	b.oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+	b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+	b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	b.image = swapImages[curImage];
+	b.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+	vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+		VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nil, 0, nil, 1, &b);
+	*pcmd = cmd;
+	return true;
+}
+
+static void
+endSwapRead(VkCommandBuffer cmd)
+{
+	VkImageMemoryBarrier b = {};
+	b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+	b.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+	b.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+	b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+	b.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+	b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	b.image = swapImages[curImage];
+	b.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+	vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+		VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, nil, 0, nil, 1, &b);
+}
+
+// Copy the framebuffer into the current context raster, like glCopyTexSubImage2D in gl3:
+// texture rows are bottom-up (GL convention), the swapchain image is top-down, so the blit flips.
 static bool32
 rasterRenderFast(Raster *raster, int32 x, int32 y)
 {
-	// TODO: copy framebuffer to texture
-	return 0;
+	Raster *src = raster;
+	Raster *dst = Raster::getCurrentContext();
+	if(!canCopyFb || dst == nil || src->parent->type != Raster::CAMERA)
+		return 0;
+	switch(dst->type){
+	case Raster::NORMAL:
+	case Raster::TEXTURE:
+	case Raster::CAMERATEXTURE:
+		break;
+	default:
+		return 0;
+	}
+	VkRasterData *vr = GETGL3RASTEREXT(dst)->vk;
+	if(vr == nil || vr->isDepth || vr->format != VK_FORMAT_R8G8B8A8_UNORM)
+		return 0;
+
+	int32 srcW = src->width, srcH = src->height;
+	if(srcW > (int32)swapExtent.width) srcW = swapExtent.width;
+	if(srcH > (int32)swapExtent.height) srcH = swapExtent.height;
+	int32 dstW = vr->width, dstH = vr->height;
+	// texture row t holds framebuffer row (from the bottom) t-base
+	int32 base = dstH - srcH - y;
+	int32 t0 = base < 0 ? 0 : base;
+	int32 t1 = base+srcH > dstH ? dstH : base+srcH;
+	int32 c0 = x < 0 ? 0 : x;
+	int32 c1 = x+srcW > dstW ? dstW : x+srcW;
+	if(t1 <= t0 || c1 <= c0)
+		return 1;
+
+	VkCommandBuffer cmd;
+	if(!beginSwapRead(&cmd))
+		return 0;
+
+	VkImageMemoryBarrier b = {};
+	b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+	b.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+	b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+	// a pending image is made SHADER_READ by the upload cmd, which runs before this one
+	b.oldLayout = vr->pending ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : vr->layout;
+	b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+	b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	b.image = vr->image;
+	b.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, (uint32)vr->numLevels, 0, 1 };
+	vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+		VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nil, 0, nil, 1, &b);
+
+	VkImageBlit blit = {};
+	blit.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+	blit.srcOffsets[0] = { c0-x, srcH-(t1-base), 0 };
+	blit.srcOffsets[1] = { c1-x, srcH-(t0-base), 1 };
+	blit.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+	blit.dstOffsets[0] = { c0, t1, 0 };
+	blit.dstOffsets[1] = { c1, t0, 1 };
+	vkCmdBlitImage(cmd, swapImages[curImage], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+		vr->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
+
+	b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+	b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+	b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+	b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+	vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+		VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nil, 0, nil, 1, &b);
+	if(!vr->pending)
+		vr->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+	endSwapRead(cmd);
+	// the next draw resumes the swapchain pass
+	return 1;
 }
+
+// Read the framebuffer as RGB, rows bottom-up like glReadPixels. Waits for the GPU.
+void
+vkReadFramebuffer(uint8 *rgb, int32 width, int32 height)
+{
+	memset(rgb, 0, width*height*3);
+	if(!canReadFb || !frameActive)
+		return;
+	if(width > (int32)swapExtent.width) width = swapExtent.width;
+	if(height > (int32)swapExtent.height) height = swapExtent.height;
+	VkCommandBuffer cmd;
+	if(!beginSwapRead(&cmd))
+		return;
+	VkBufferCreateInfo bci = {};
+	bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+	bci.size = width*height*4;
+	bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+	VmaAllocationCreateInfo aci = {};
+	aci.usage = VMA_MEMORY_USAGE_AUTO;
+	aci.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+	VkBuffer buf;
+	VmaAllocation alloc;
+	VmaAllocationInfo ai;
+	VKCHECK(vmaCreateBuffer(vkGlobals.allocator, &bci, &aci, &buf, &alloc, &ai));
+	VkBufferImageCopy c = {};
+	c.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+	c.imageExtent = { (uint32)width, (uint32)height, 1 };
+	vkCmdCopyImageToBuffer(cmd, swapImages[curImage], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buf, 1, &c);
+	endSwapRead(cmd);
+	vkFlushUploadsAndWait();
+	vmaInvalidateAllocation(vkGlobals.allocator, alloc, 0, VK_WHOLE_SIZE);
+	bool bgr = swapFormat == VK_FORMAT_B8G8R8A8_UNORM || swapFormat == VK_FORMAT_B8G8R8A8_SRGB;
+	uint8 *src = (uint8*)ai.pMappedData;
+	for(int32 y = 0; y < height; y++){
+		uint8 *s = src + (height-1-y)*width*4;
+		uint8 *d = rgb + y*width*3;
+		for(int32 x = 0; x < width; x++){
+			d[0] = s[bgr ? 2 : 0];
+			d[1] = s[1];
+			d[2] = s[bgr ? 0 : 2];
+			s += 4;
+			d += 3;
+		}
+	}
+	vmaDestroyBuffer(vkGlobals.allocator, buf, alloc);
+}
+
+int32 vkGetFramebufferWidth(void) { return swapExtent.width; }
+int32 vkGetFramebufferHeight(void) { return swapExtent.height; }
 
 /*
  * Device creation
@@ -980,7 +1607,17 @@ startVulkan(void)
 	qci.queueCount = 1;
 	qci.pQueuePriorities = &prio;
 	const char *devExts[] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME };
+	VkPhysicalDeviceFeatures avail, feats = {};
+	vkGetPhysicalDeviceFeatures(vkGlobals.physDevice, &avail);
+	feats.samplerAnisotropy = avail.samplerAnisotropy;
+	feats.textureCompressionBC = avail.textureCompressionBC;
+	feats.textureCompressionASTC_LDR = avail.textureCompressionASTC_LDR;
+	vkGlobals.features = feats;
+	gl3Caps.dxtSupported = !!feats.textureCompressionBC;
+	gl3Caps.astcSupported = !!feats.textureCompressionASTC_LDR;
+	gl3Caps.maxAnisotropy = feats.samplerAnisotropy ? vkGlobals.props.limits.maxSamplerAnisotropy : 1.0f;
 	VkDeviceCreateInfo dci = {};
+	dci.pEnabledFeatures = &feats;
 	dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
 	dci.queueCreateInfoCount = 1;
 	dci.pQueueCreateInfos = &qci;
@@ -1022,6 +1659,16 @@ startVulkan(void)
 	}
 	assert(depthFormat != VK_FORMAT_UNDEFINED);
 
+	// multisampling: the largest supported count not above what was asked for
+	{
+		VkSampleCountFlags ok = vkGlobals.props.limits.framebufferColorSampleCounts &
+			vkGlobals.props.limits.framebufferDepthSampleCounts;
+		msaaSamples = VK_SAMPLE_COUNT_1_BIT;
+		for(uint32 c = 2; c <= 16 && c <= wantSamples; c *= 2)
+			if(ok & c)
+				msaaSamples = (VkSampleCountFlagBits)c;
+	}
+
 	createRenderPass();
 
 	// frames
@@ -1029,7 +1676,7 @@ startVulkan(void)
 		Frame *f = &frames[i];
 		VkCommandPoolCreateInfo pci = {};
 		pci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
-		pci.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
+		pci.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT | VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
 		pci.queueFamilyIndex = vkGlobals.queueFamily;
 		VKCHECK(vkCreateCommandPool(vkGlobals.device, &pci, nil, &f->pool));
 		VkCommandBufferAllocateInfo cai = {};
@@ -1061,8 +1708,8 @@ startVulkan(void)
 static void
 createLayoutsAndPools(void)
 {
-	VkDescriptorSetLayoutBinding ub[UB_NUM];
-	for(int i = 0; i < UB_NUM; i++){
+	VkDescriptorSetLayoutBinding ub[UB_NUM_BINDINGS];
+	for(int i = 0; i < UB_NUM_BINDINGS; i++){
 		ub[i] = {};
 		ub[i].binding = i;
 		ub[i].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
@@ -1071,7 +1718,7 @@ createLayoutsAndPools(void)
 	}
 	VkDescriptorSetLayoutCreateInfo lci = {};
 	lci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-	lci.bindingCount = UB_NUM;
+	lci.bindingCount = UB_NUM_BINDINGS;
 	lci.pBindings = ub;
 	VKCHECK(vkCreateDescriptorSetLayout(vkGlobals.device, &lci, nil, &vkGlobals.uboSetLayout));
 
@@ -1093,7 +1740,7 @@ createLayoutsAndPools(void)
 
 	VkDescriptorPoolSize ps[2];
 	ps[0].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
-	ps[0].descriptorCount = 64*UB_NUM;
+	ps[0].descriptorCount = 64*UB_NUM_BINDINGS;
 	ps[1].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
 	ps[1].descriptorCount = 16384;
 	VkDescriptorPoolCreateInfo dpci = {};
@@ -1155,6 +1802,7 @@ termVulkan(void)
 	vkDestroyPipelines();
 	vkDestroyShaders();
 	vkDestroySamplers();
+	vkShutdownShaderCompiler();
 	return 1;
 }
 
@@ -1180,7 +1828,7 @@ stopVulkan(void)
 	vkDestroyPipelineLayout(dev, vkGlobals.pipeLayout, nil);
 	vkDestroyDescriptorSetLayout(dev, vkGlobals.texSetLayout, nil);
 	vkDestroyDescriptorSetLayout(dev, vkGlobals.uboSetLayout, nil);
-	vkDestroyRenderPass(dev, vkGlobals.renderPass, nil);
+	destroyRenderPasses();
 	vmaDestroyAllocator(vkGlobals.allocator);
 	vkDestroyDevice(dev, nil);
 	vkDestroySurfaceKHR(vkGlobals.instance, vkGlobals.surface, nil);
@@ -1239,9 +1887,22 @@ deviceSystemSDL2(DeviceReq req, void *arg, int32 n)
 		return 1;
 
 	case DEVICEGETMAXMULTISAMPLINGLEVELS:
+		// before the device exists we can't know, GL drivers commonly do 8
+		if(vkGlobals.device == VK_NULL_HANDLE)
+			return 8;
+		{
+			VkSampleCountFlags ok = vkGlobals.props.limits.framebufferColorSampleCounts &
+				vkGlobals.props.limits.framebufferDepthSampleCounts;
+			int32 m = 1;
+			for(int32 c = 2; c <= 16; c *= 2)
+				if(ok & c) m = c;
+			return m;
+		}
 	case DEVICEGETMULTISAMPLINGLEVELS:
-		return 1;
+		return vkGlobals.device ? (int32)msaaSamples : (int32)(wantSamples ? wantSamples : 1);
 	case DEVICESETMULTISAMPLINGLEVELS:
+		// takes effect when the device is started
+		wantSamples = n < 1 ? 1 : n;
 		return 1;
 	default:
 		assert(0 && "not implemented");

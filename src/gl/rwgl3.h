@@ -174,6 +174,22 @@ struct Im2DVertex
 	float getV(void) { return this->v; }
 };
 
+#ifdef RW_VULKAN
+// AttribDesc::type: a VkFormat, or one of these with size and normalized like GL
+enum {
+	ATTRIBTYPE_BYTE = 0x1400,
+	ATTRIBTYPE_UBYTE = 0x1401,
+	ATTRIBTYPE_SHORT = 0x1402,
+	ATTRIBTYPE_USHORT = 0x1403,
+	ATTRIBTYPE_INT = 0x1404,
+	ATTRIBTYPE_UINT = 0x1405,
+	ATTRIBTYPE_FLOAT = 0x1406
+};
+// im2d with a vertex layout of your own; the current im2dOverrideShader (or the default
+// im2d shader) draws it, u_xform is set like for normal im2d
+void im2DRenderIndexedPrimitiveCustom(PrimitiveType primType, AttribDesc *attribs, int32 numAttribs,
+	void *vertices, int32 numVertices, void *indices, int32 numIndices);
+#endif
 void setAttribPointers(AttribDesc *attribDescs, int32 numAttribs);
 void disableAttribPointers(AttribDesc *attribDescs, int32 numAttribs);
 void setupVertexInput(InstanceDataHeader *header);

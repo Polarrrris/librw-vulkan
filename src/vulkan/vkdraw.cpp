@@ -45,6 +45,7 @@ struct RwRasterStateCache {
 	Texture::Addressing addressingU;
 	Texture::Addressing addressingV;
 	Texture::FilterMode filter;
+	int32 maxAniso;
 };
 
 #define MAXNUMSTAGES 8
@@ -139,10 +140,16 @@ static VkDescriptorSet boundTexSet[2];
 static bool texDirty[2] = { true, true };
 
 static void
-setFilterMode(uint32 stage, int32 filter)
+setFilterMode(uint32 stage, int32 filter, int32 maxAniso = 1)
 {
 	if(rwStateCache.texstage[stage].filter != (Texture::FilterMode)filter){
 		rwStateCache.texstage[stage].filter = (Texture::FilterMode)filter;
+		if(stage < 2) texDirty[stage] = true;
+	}
+	if(maxAniso < 1) maxAniso = 1;
+	if(maxAniso > 16) maxAniso = 16;
+	if(rwStateCache.texstage[stage].maxAniso != maxAniso){
+		rwStateCache.texstage[stage].maxAniso = maxAniso;
 		if(stage < 2) texDirty[stage] = true;
 	}
 }
@@ -239,7 +246,7 @@ setTexture(int32 stage, Texture *tex)
 		return;
 	}
 	setRasterStageOnly(stage, tex->raster);
-	setFilterMode(stage, tex->getFilter());
+	setFilterMode(stage, tex->getFilter(), tex->getMaxAnisotropy());
 	setAddressU(stage, tex->getAddressU());
 	setAddressV(stage, tex->getAddressV());
 }
@@ -683,11 +690,42 @@ Shader *skinShader, *skinShader_noAT, *skinShader_fullLight, *skinShader_fullLig
 Shader *envShader, *envShader_noAT, *envShader_fullLight, *envShader_fullLight_noAT;
 Shader *im2dOverrideShader;
 
-static Shader shaders[SH_NUM];
+// all shaders by id; built-in ones are 0..SH_NUM-1
+static VkShaderData *shaderTable[VK_MAX_SHADERS];
+static Shader builtinShaders[SH_NUM];
+static VkShaderData builtinData[SH_NUM];
+static int32 builtinLocations[SH_NUM][MAX_UNIFORMS];
+
+VkShaderData*
+vkGetShaderData(int32 id)
+{
+	return shaderTable[id];
+}
+
+int32
+vkAllocShaderId(VkShaderData *sd)
+{
+	for(int32 i = SH_NUM; i < VK_MAX_SHADERS; i++)
+		if(shaderTable[i] == nil){
+			shaderTable[i] = sd;
+			sd->id = i;
+			return i;
+		}
+	return -1;
+}
+
+void
+vkFreeShaderId(int32 id)
+{
+	if(id >= SH_NUM && id < VK_MAX_SHADERS)
+		shaderTable[id] = nil;
+}
 
 void
 Shader::use(void)
 {
+	if(this->vk->generic && this->vk->resolvedUniforms != uniformRegistry.numUniforms)
+		vkResolveShaderUniforms(this);
 	currentShader = this;
 }
 
@@ -708,6 +746,8 @@ makeModule(const uint32_t *code, size_t size)
 void
 vkCreateShaders(void)
 {
+	vkRegisterBuiltinUniforms();
+
 	VkShaderModule def = MOD(spv_default_vs);
 	VkShaderModule defFL = MOD(spv_default_fl_vs);
 	VkShaderModule skin = MOD(spv_skin_vs);
@@ -735,25 +775,40 @@ vkCreateShaders(void)
 		{ im3d, simple, IN_IM },
 	};
 	for(int i = 0; i < SH_NUM; i++){
-		shaders[i].id = i;
-		shaders[i].vs = defs[i].vs;
-		shaders[i].fs = defs[i].fs;
-		shaders[i].inputMask = defs[i].in;
+		VkShaderData *sd = &builtinData[i];
+		sd->id = i;
+		sd->vs = defs[i].vs;
+		sd->fs = defs[i].fs;
+		sd->inputMask = defs[i].in;
+		sd->numTexStages = i >= SH_ENV && i <= SH_ENV_FL_NOAT ? 2 : 1;
+		sd->generic = false;
+		sd->blockSize = 0;
+		sd->resolvedUniforms = 0;
+		Shader *sh = &builtinShaders[i];
+		sh->program = i;
+		for(int j = 0; j < MAX_UNIFORMS; j++)
+			builtinLocations[i][j] = -1;
+		sh->uniformLocations = builtinLocations[i];
+		sh->serialNums = nil;
+		sh->numUniforms = MAX_UNIFORMS;
+		sh->vk = sd;
+		sd->shader = sh;
+		shaderTable[i] = sd;
 	}
-	defaultShader = &shaders[SH_DEFAULT];
-	defaultShader_noAT = &shaders[SH_DEFAULT_NOAT];
-	defaultShader_fullLight = &shaders[SH_DEFAULT_FL];
-	defaultShader_fullLight_noAT = &shaders[SH_DEFAULT_FL_NOAT];
-	skinShader = &shaders[SH_SKIN];
-	skinShader_noAT = &shaders[SH_SKIN_NOAT];
-	skinShader_fullLight = &shaders[SH_SKIN_FL];
-	skinShader_fullLight_noAT = &shaders[SH_SKIN_FL_NOAT];
-	envShader = &shaders[SH_ENV];
-	envShader_noAT = &shaders[SH_ENV_NOAT];
-	envShader_fullLight = &shaders[SH_ENV_FL];
-	envShader_fullLight_noAT = &shaders[SH_ENV_FL_NOAT];
-	im2dShader = &shaders[SH_IM2D];
-	im3dShader = &shaders[SH_IM3D];
+	defaultShader = &builtinShaders[SH_DEFAULT];
+	defaultShader_noAT = &builtinShaders[SH_DEFAULT_NOAT];
+	defaultShader_fullLight = &builtinShaders[SH_DEFAULT_FL];
+	defaultShader_fullLight_noAT = &builtinShaders[SH_DEFAULT_FL_NOAT];
+	skinShader = &builtinShaders[SH_SKIN];
+	skinShader_noAT = &builtinShaders[SH_SKIN_NOAT];
+	skinShader_fullLight = &builtinShaders[SH_SKIN_FL];
+	skinShader_fullLight_noAT = &builtinShaders[SH_SKIN_FL_NOAT];
+	envShader = &builtinShaders[SH_ENV];
+	envShader_noAT = &builtinShaders[SH_ENV_NOAT];
+	envShader_fullLight = &builtinShaders[SH_ENV_FL];
+	envShader_fullLight_noAT = &builtinShaders[SH_ENV_FL_NOAT];
+	im2dShader = &builtinShaders[SH_IM2D];
+	im3dShader = &builtinShaders[SH_IM3D];
 	currentShader = defaultShader;
 
 	resetRenderState();
@@ -762,10 +817,15 @@ vkCreateShaders(void)
 void
 vkDestroyShaders(void)
 {
+	// runtime compiled ones the user didn't destroy
+	for(int i = SH_NUM; i < VK_MAX_SHADERS; i++)
+		if(shaderTable[i])
+			shaderTable[i]->shader->destroy();
 	std::vector<VkShaderModule> mods;
 	for(int i = 0; i < SH_NUM; i++){
-		mods.push_back(shaders[i].vs);
-		mods.push_back(shaders[i].fs);
+		mods.push_back(builtinData[i].vs);
+		mods.push_back(builtinData[i].fs);
+		shaderTable[i] = nil;
 	}
 	for(size_t i = 0; i < mods.size(); i++){
 		if(mods[i] == VK_NULL_HANDLE) continue;
@@ -787,10 +847,47 @@ struct VertexLayout
 };
 static std::vector<VertexLayout> vertexLayouts;
 
+// GL style (type, size, normalized) to a VkFormat
+static VkFormat
+glAttribFormat(int32 type, int32 size, bool32 normalized)
+{
+	static const VkFormat f32[] = { VK_FORMAT_R32_SFLOAT, VK_FORMAT_R32G32_SFLOAT, VK_FORMAT_R32G32B32_SFLOAT, VK_FORMAT_R32G32B32A32_SFLOAT };
+	static const VkFormat u8n[] = { VK_FORMAT_R8_UNORM, VK_FORMAT_R8G8_UNORM, VK_FORMAT_R8G8B8_UNORM, VK_FORMAT_R8G8B8A8_UNORM };
+	static const VkFormat u8[] = { VK_FORMAT_R8_UINT, VK_FORMAT_R8G8_UINT, VK_FORMAT_R8G8B8_UINT, VK_FORMAT_R8G8B8A8_UINT };
+	static const VkFormat s8n[] = { VK_FORMAT_R8_SNORM, VK_FORMAT_R8G8_SNORM, VK_FORMAT_R8G8B8_SNORM, VK_FORMAT_R8G8B8A8_SNORM };
+	static const VkFormat s8[] = { VK_FORMAT_R8_SINT, VK_FORMAT_R8G8_SINT, VK_FORMAT_R8G8B8_SINT, VK_FORMAT_R8G8B8A8_SINT };
+	static const VkFormat u16n[] = { VK_FORMAT_R16_UNORM, VK_FORMAT_R16G16_UNORM, VK_FORMAT_R16G16B16_UNORM, VK_FORMAT_R16G16B16A16_UNORM };
+	static const VkFormat u16[] = { VK_FORMAT_R16_UINT, VK_FORMAT_R16G16_UINT, VK_FORMAT_R16G16B16_UINT, VK_FORMAT_R16G16B16A16_UINT };
+	static const VkFormat s16n[] = { VK_FORMAT_R16_SNORM, VK_FORMAT_R16G16_SNORM, VK_FORMAT_R16G16B16_SNORM, VK_FORMAT_R16G16B16A16_SNORM };
+	static const VkFormat s16[] = { VK_FORMAT_R16_SINT, VK_FORMAT_R16G16_SINT, VK_FORMAT_R16G16B16_SINT, VK_FORMAT_R16G16B16A16_SINT };
+	static const VkFormat i32[] = { VK_FORMAT_R32_SINT, VK_FORMAT_R32G32_SINT, VK_FORMAT_R32G32B32_SINT, VK_FORMAT_R32G32B32A32_SINT };
+	static const VkFormat ui32[] = { VK_FORMAT_R32_UINT, VK_FORMAT_R32G32_UINT, VK_FORMAT_R32G32B32_UINT, VK_FORMAT_R32G32B32A32_UINT };
+	if(size < 1 || size > 4) return VK_FORMAT_UNDEFINED;
+	switch(type){
+	case ATTRIBTYPE_FLOAT: return f32[size-1];
+	case ATTRIBTYPE_UBYTE: return (normalized ? u8n : u8)[size-1];
+	case ATTRIBTYPE_BYTE: return (normalized ? s8n : s8)[size-1];
+	case ATTRIBTYPE_USHORT: return (normalized ? u16n : u16)[size-1];
+	case ATTRIBTYPE_SHORT: return (normalized ? s16n : s16)[size-1];
+	case ATTRIBTYPE_INT: return i32[size-1];
+	case ATTRIBTYPE_UINT: return ui32[size-1];
+	}
+	return VK_FORMAT_UNDEFINED;
+}
+
 int32
 vkRegisterVertexLayout(AttribDesc *attribs, int32 numAttribs)
 {
 	assert(numAttribs <= 16);
+	AttribDesc conv[16];
+	memcpy(conv, attribs, numAttribs*sizeof(AttribDesc));
+	for(int32 i = 0; i < numAttribs; i++)
+		if(conv[i].type >= ATTRIBTYPE_BYTE && conv[i].type <= ATTRIBTYPE_FLOAT){
+			conv[i].type = glAttribFormat(conv[i].type, conv[i].size, conv[i].normalized);
+			conv[i].size = 0;
+			conv[i].normalized = 0;
+		}
+	attribs = conv;
 	for(size_t i = 0; i < vertexLayouts.size(); i++){
 		VertexLayout &l = vertexLayouts[i];
 		if(l.numAttribs == numAttribs &&
@@ -811,6 +908,8 @@ vkRegisterVertexLayout(AttribDesc *attribs, int32 numAttribs)
  */
 
 static std::unordered_map<uint64, VkPipeline> pipelines;
+static VkPipeline boundPipelineRef(void);
+static void resetBoundPipeline(void);
 
 static VkBlendFactor blendMap[] = {
 	VK_BLEND_FACTOR_ZERO,	// actually invalid
@@ -854,7 +953,7 @@ static VkCompareOp stencilFuncMap[] = {
 // pipeline key bits
 struct PipeKey
 {
-	uint32 shader : 5;
+	uint32 shader : 7;
 	uint32 topology : 3;
 	uint32 layout : 8;
 	uint32 blend : 1;
@@ -864,6 +963,7 @@ struct PipeKey
 	uint32 zwrite : 1;
 	uint32 cull : 2;
 	uint32 stencil : 1;
+	uint32 rt : 1;		// render to texture pass
 	// stencil state, only meaningful with stencil == 1
 	uint32 sfunc : 4;
 	uint32 sfail : 4;
@@ -882,7 +982,7 @@ keyToInt(const PipeKey &k)
 static VkPipeline
 createPipeline(const PipeKey &k)
 {
-	Shader *sh = &shaders[k.shader];
+	VkShaderData *sh = vkGetShaderData(k.shader);
 	VertexLayout &vl = vertexLayouts[k.layout];
 
 	VkPipelineShaderStageCreateInfo stages[2] = {};
@@ -956,7 +1056,7 @@ createPipeline(const PipeKey &k)
 
 	VkPipelineMultisampleStateCreateInfo ms = {};
 	ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
-	ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+	ms.rasterizationSamples = k.rt ? VK_SAMPLE_COUNT_1_BIT : vkGlobals.samples;
 
 	VkPipelineDepthStencilStateCreateInfo ds = {};
 	ds.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
@@ -1010,11 +1110,36 @@ createPipeline(const PipeKey &k)
 	pci.pColorBlendState = &cb;
 	pci.pDynamicState = &dy;
 	pci.layout = vkGlobals.pipeLayout;
-	pci.renderPass = vkGlobals.renderPass;
+	pci.renderPass = k.rt ? vkGlobals.targetPass : vkGlobals.renderPass;
 	pci.subpass = 0;
 	VkPipeline p;
 	VKCHECK(vkCreateGraphicsPipelines(vkGlobals.device, vkGlobals.pipeCache, 1, &pci, nil, &p));
 	return p;
+}
+
+void
+vkDestroyPipelinesOfShader(int32 id)
+{
+	bool any = false;
+	for(auto &kv : pipelines)
+		if((int32)(kv.first & 0x7F) == id){
+			any = true;
+			break;
+		}
+	if(!any)
+		return;
+	// pipelines may still be in use
+	vkFlushUploadsAndWait();
+	VKCHECK(vkDeviceWaitIdle(vkGlobals.device));
+	for(auto it = pipelines.begin(); it != pipelines.end();){
+		if((int32)(it->first & 0x7F) == id){
+			if(it->second == boundPipelineRef())
+				resetBoundPipeline();
+			vkDestroyPipeline(vkGlobals.device, it->second, nil);
+			it = pipelines.erase(it);
+		}else
+			++it;
+	}
 }
 
 void
@@ -1030,8 +1155,10 @@ vkDestroyPipelines(void)
  */
 
 static VkPipeline boundPipeline;
+static VkPipeline boundPipelineRef(void) { return boundPipeline; }
+static void resetBoundPipeline(void) { boundPipeline = VK_NULL_HANDLE; }
 static VkDescriptorSet boundUboSet;
-static uint32 uboOffsets[UB_NUM];
+static uint32 uboOffsets[UB_NUM_BINDINGS];
 static bool uboOffsetsDirty;
 static VkBuffer boundVbuf, boundIbuf;
 static VkDeviceSize boundVoff, boundIoff;
@@ -1095,11 +1222,12 @@ static uint32
 samplerKey(int stage)
 {
 	RwRasterStateCache *ts = &rwStateCache.texstage[stage];
-	return ts->filter | ts->addressingU<<4 | ts->addressingV<<8;
+	int32 aniso = ts->maxAniso > 1 ? ts->maxAniso : 1;
+	return ts->filter | ts->addressingU<<4 | ts->addressingV<<8 | aniso<<12;
 }
 
 static void
-flushUniforms(VkCommandBuffer cmd)
+flushUniforms(VkCommandBuffer cmd, VkShaderData *sd)
 {
 	static const uint32 sizes[UB_NUM] = {
 		sizeof(UniformScene), sizeof(UniformObject),
@@ -1115,6 +1243,19 @@ flushUniforms(VkCommandBuffer cmd)
 	for(;;){
 		VkDescriptorSet set = VK_NULL_HANDLE;
 		bool restart = false;
+		bool generic = sd->generic && sd->blockSize;
+		if(generic){
+			// packed from the registry for every draw
+			VkBuffer buf;
+			VkDeviceSize off;
+			VkDescriptorSet before = vkCurrentUboSet();
+			uint8 *dst = (uint8*)vkRingAlloc(sd->blockSize, align, &buf, &off, VK_GENERIC_UBO_RANGE);
+			if(vkCurrentUboSet() != before)
+				uboOffsetsDirty = true;	// everything is dirty now and goes to the new chunk
+			vkPackGenericUniforms(sd, dst);
+			uboOffsets[UB_GENERIC] = off;
+			uboOffsetsDirty = true;
+		}
 		for(int i = 0; i < UB_NUM; i++){
 			if(!uniformDirty[i])
 				continue;
@@ -1122,7 +1263,7 @@ flushUniforms(VkCommandBuffer cmd)
 			VkDeviceSize off;
 			VkDescriptorSet before = vkCurrentUboSet();
 			void *dst = vkRingAlloc(sizes[i], align, &buf, &off);
-			if(vkCurrentUboSet() != before && i != 0){
+			if(vkCurrentUboSet() != before && (i != 0 || generic)){
 				restart = true;
 				break;
 			}
@@ -1136,7 +1277,7 @@ flushUniforms(VkCommandBuffer cmd)
 		set = vkCurrentUboSet();
 		if(set != boundUboSet || uboOffsetsDirty){
 			vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vkGlobals.pipeLayout,
-				0, 1, &set, UB_NUM, uboOffsets);
+				0, 1, &set, UB_NUM_BINDINGS, uboOffsets);
 			boundUboSet = set;
 			uboOffsetsDirty = false;
 		}
@@ -1169,11 +1310,12 @@ vkDraw(VkPrimitiveTopology topo, int32 layout, uint32 count, uint32 first, bool 
 	if(!vkBeginRendering())
 		return;
 	VkCommandBuffer cmd = vkGetDrawCmd();
-	Shader *sh = currentShader;
+	VkShaderData *sh = currentShader->vk;
 
 	PipeKey k;
 	memset(&k, 0, sizeof(k));
 	k.shader = sh->id;
+	k.rt = vkRenderingToTarget() ? 1 : 0;
 	k.topology = topo;
 	k.layout = layout;
 	k.blend = rwStateCache.blendEnable ? 1 : 0;
@@ -1226,9 +1368,8 @@ vkDraw(VkPrimitiveTopology topo, int32 layout, uint32 count, uint32 first, bool 
 		boundStencilMask = boundStencilWriteMask = ~0u;
 	}
 
-	flushUniforms(cmd);
-	bool env = sh->id >= SH_ENV && sh->id <= SH_ENV_FL_NOAT;
-	flushTextures(cmd, env ? 2 : 1);
+	flushUniforms(cmd, sh);
+	flushTextures(cmd, sh->numTexStages);
 
 	if(indexed)
 		vkCmdDrawIndexed(cmd, count, 1, first, 0, 0);

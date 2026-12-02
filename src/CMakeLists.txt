@@ -165,6 +165,7 @@ if(LIBRW_PLATFORM_GL3 AND LIBRW_GL3_VULKAN)
         vulkan/vkpipe.cpp
         vulkan/vkimmed.cpp
         vulkan/vkvma.cpp
+        vulkan/vkshader.cpp
     )
     target_include_directories(librw PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/ext/include")
     target_compile_definitions(librw PUBLIC RW_VULKAN)
@@ -173,6 +174,20 @@ if(LIBRW_PLATFORM_GL3 AND LIBRW_GL3_VULKAN)
     target_link_libraries(librw PUBLIC SDL2::SDL2)
     find_library(VULKAN_LIBRARY NAMES vulkan libvulkan.so.1 REQUIRED)
     target_link_libraries(librw PRIVATE ${VULKAN_LIBRARY})
+    # glslang compiles the GL style shaders of Shader::create; linked statically when possible
+    find_path(GLSLANG_INCLUDE_DIR glslang/Public/ShaderLang.h REQUIRED)
+    target_include_directories(librw PRIVATE ${GLSLANG_INCLUDE_DIR})
+    foreach(lib glslang-default-resource-limits glslang SPIRV SPIRV-Tools-opt SPIRV-Tools)
+        string(MAKE_C_IDENTIFIER ${lib} libvar)
+        find_library(LIB_${libvar} NAMES lib${lib}.a ${lib})
+        if(LIB_${libvar})
+            target_link_libraries(librw PRIVATE ${LIB_${libvar}})
+        elseif(NOT lib MATCHES "^SPIRV")
+            message(FATAL_ERROR "${lib} not found")
+        endif()
+    endforeach()
+    find_package(Threads REQUIRED)
+    target_link_libraries(librw PRIVATE Threads::Threads)
 elseif(LIBRW_PLATFORM_GL3)
     if (LIBRW_GL3_GFXLIB STREQUAL "GLFW")
         if (NOT TARGET glfw)

@@ -141,6 +141,30 @@ im2DRenderIndexedPrimitive(PrimitiveType primType,
 }
 
 
+void
+im2DRenderIndexedPrimitiveCustom(PrimitiveType primType, AttribDesc *attribs, int32 numAttribs,
+	void *vertices, int32 numVertices, void *indices, int32 numIndices)
+{
+	// layouts are cached by content
+	if(numVertices <= 0 || numIndices <= 0 || numAttribs <= 0 || !vkBeginRendering())
+		return;
+	int32 layout = vkRegisterVertexLayout(attribs, numAttribs);
+	uint32 stride = attribs[0].stride;
+	VkBuffer vbuf, ibuf;
+	VkDeviceSize voff, ioff;
+	void *dst = vkRingAlloc(numVertices*stride, 16, &vbuf, &voff);
+	memcpy(dst, vertices, numVertices*stride);
+	dst = vkRingAlloc(numIndices*2, 4, &ibuf, &ioff);
+	memcpy(dst, indices, numIndices*2);
+	vkSetVertexBuffers(vbuf, voff, ibuf, ioff);
+	if(im2dOverrideShader)
+		im2dOverrideShader->use();
+	else
+		im2dShader->use();
+	im2DSetXform();
+	vkDraw(primTypeMap[primType], layout, numIndices, 0, true);
+}
+
 // Im3D
 
 static VkBuffer im3dVbuf;
