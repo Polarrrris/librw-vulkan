@@ -9,7 +9,11 @@
 // TODO: clean up the opengl defines
 //       and figure out what we even want here...
 #ifdef RW_GL3
+// RW_VULKAN: the GL3 platform (same native formats and pipelines)
+// implemented on top of Vulkan instead of OpenGL.
+#ifndef RW_VULKAN
 #define RW_OPENGL
+#endif
 #define RWDEVICE gl3
 // doesn't help
 //#define RW_GL_USE_VAOS

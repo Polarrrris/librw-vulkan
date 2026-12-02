@@ -1,0 +1,1243 @@
+// librw GL3 platform on Vulkan: render state, uniforms, shaders, pipelines, drawing.
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <assert.h>
+#include <vector>
+#include <unordered_map>
+
+#include "../rwbase.h"
+#include "../rwerror.h"
+#include "../rwplg.h"
+#include "../rwrender.h"
+#include "../rwengine.h"
+#include "../rwpipeline.h"
+#include "../rwobjects.h"
+
+#ifdef RW_VULKAN
+
+#include "rwvkimpl.h"
+
+#define PLUGIN_ID 0
+
+namespace rw {
+namespace gl3 {
+
+#include "vkshaders.inc"
+
+UniformScene uniformScene;
+UniformObject uniformObject;
+UniformDraw uniformDraw;
+UniformBones uniformBones;
+bool uniformDirty[UB_NUM];
+
+VkDescriptorSet vkCurrentUboSet(void);	// vkdevice.cpp
+
+/*
+ * Render state cache (logic copied from gl3device.cpp)
+ */
+
+int32   alphaFunc;
+float32 alphaRef;
+
+struct RwRasterStateCache {
+	Raster *raster;
+	Texture::Addressing addressingU;
+	Texture::Addressing addressingV;
+	Texture::FilterMode filter;
+};
+
+#define MAXNUMSTAGES 8
+
+struct RwStateCache {
+	bool32 vertexAlpha;
+	uint32 alphaTestEnable;
+	uint32 alphaFunc;
+	bool32 textureAlpha;
+	bool32 blendEnable;
+	uint32 srcblend, destblend;
+	uint32 zwrite;
+	uint32 ztest;
+	uint32 cullmode;
+	uint32 stencilenable;
+	uint32 stencilpass;
+	uint32 stencilfail;
+	uint32 stencilzfail;
+	uint32 stencilfunc;
+	uint32 stencilref;
+	uint32 stencilmask;
+	uint32 stencilwritemask;
+	uint32 fogEnable;
+	float32 fogStart;
+	float32 fogEnd;
+	bool32 gsalpha;
+	uint32 gsalpharef;
+	RwRasterStateCache texstage[MAXNUMSTAGES];
+};
+static RwStateCache rwStateCache;
+
+static bool alphaStateDirty = true;
+static bool fogStateDirty = true;
+
+void
+setAlphaBlend(bool32 enable)
+{
+	rwStateCache.blendEnable = enable;
+}
+
+bool32
+getAlphaBlend(void)
+{
+	return rwStateCache.blendEnable;
+}
+
+bool32 getAlphaTest(void) { return rwStateCache.alphaTestEnable; }
+
+static void
+setAlphaTest(bool32 enable)
+{
+	uint32 shaderfunc;
+	if(rwStateCache.alphaTestEnable != enable){
+		rwStateCache.alphaTestEnable = enable;
+		shaderfunc = rwStateCache.alphaTestEnable ? rwStateCache.alphaFunc : ALPHAALWAYS;
+		if(alphaFunc != (int32)shaderfunc){
+			alphaFunc = shaderfunc;
+			alphaStateDirty = true;
+		}
+	}
+}
+
+static void
+setAlphaTestFunction(uint32 function)
+{
+	uint32 shaderfunc;
+	if(rwStateCache.alphaFunc != function){
+		rwStateCache.alphaFunc = function;
+		shaderfunc = rwStateCache.alphaTestEnable ? rwStateCache.alphaFunc : ALPHAALWAYS;
+		if(alphaFunc != (int32)shaderfunc){
+			alphaFunc = shaderfunc;
+			alphaStateDirty = true;
+		}
+	}
+}
+
+static void
+setVertexAlpha(bool32 enable)
+{
+	if(rwStateCache.vertexAlpha != enable){
+		if(!rwStateCache.textureAlpha){
+			setAlphaBlend(enable);
+			setAlphaTest(enable);
+		}
+		rwStateCache.vertexAlpha = enable;
+	}
+}
+
+// texture stages: we only remember raster and sampler state, descriptor
+// sets are looked up at draw time
+static VkDescriptorSet boundTexSet[2];
+static bool texDirty[2] = { true, true };
+
+static void
+setFilterMode(uint32 stage, int32 filter)
+{
+	if(rwStateCache.texstage[stage].filter != (Texture::FilterMode)filter){
+		rwStateCache.texstage[stage].filter = (Texture::FilterMode)filter;
+		if(stage < 2) texDirty[stage] = true;
+	}
+}
+
+static void
+setAddressU(uint32 stage, int32 addressing)
+{
+	if(rwStateCache.texstage[stage].addressingU != (Texture::Addressing)addressing){
+		rwStateCache.texstage[stage].addressingU = (Texture::Addressing)addressing;
+		if(stage < 2) texDirty[stage] = true;
+	}
+}
+
+static void
+setAddressV(uint32 stage, int32 addressing)
+{
+	if(rwStateCache.texstage[stage].addressingV != (Texture::Addressing)addressing){
+		rwStateCache.texstage[stage].addressingV = (Texture::Addressing)addressing;
+		if(stage < 2) texDirty[stage] = true;
+	}
+}
+
+static void
+setRasterStageOnly(uint32 stage, Raster *raster)
+{
+	bool32 alpha;
+	if(raster != rwStateCache.texstage[stage].raster){
+		rwStateCache.texstage[stage].raster = raster;
+		if(stage < 2) texDirty[stage] = true;
+		if(raster){
+			assert(raster->platform == PLATFORM_GL3);
+			Gl3Raster *natras = GETGL3RASTEREXT(raster);
+			rwStateCache.texstage[stage].filter = (rw::Texture::FilterMode)natras->filterMode;
+			rwStateCache.texstage[stage].addressingU = (rw::Texture::Addressing)natras->addressU;
+			rwStateCache.texstage[stage].addressingV = (rw::Texture::Addressing)natras->addressV;
+			alpha = natras->hasAlpha;
+		}else
+			alpha = 0;
+
+		if(stage == 0){
+			if(alpha != rwStateCache.textureAlpha){
+				rwStateCache.textureAlpha = alpha;
+				if(!rwStateCache.vertexAlpha){
+					setAlphaBlend(alpha);
+					setAlphaTest(alpha);
+				}
+			}
+		}
+	}
+}
+
+void
+setRasterStage(uint32 stage, Raster *raster)
+{
+	bool32 alpha;
+	if(raster != rwStateCache.texstage[stage].raster){
+		rwStateCache.texstage[stage].raster = raster;
+		if(stage < 2) texDirty[stage] = true;
+		if(raster){
+			assert(raster->platform == PLATFORM_GL3);
+			Gl3Raster *natras = GETGL3RASTEREXT(raster);
+			alpha = natras->hasAlpha;
+		}else
+			alpha = 0;
+
+		if(stage == 0){
+			if(alpha != rwStateCache.textureAlpha){
+				rwStateCache.textureAlpha = alpha;
+				if(!rwStateCache.vertexAlpha){
+					setAlphaBlend(alpha);
+					setAlphaTest(alpha);
+				}
+			}
+		}
+	}
+}
+
+void
+evictRaster(Raster *raster)
+{
+	int i;
+	for(i = 0; i < MAXNUMSTAGES; i++){
+		if(rwStateCache.texstage[i].raster != raster)
+			continue;
+		setRasterStage(i, nil);
+	}
+}
+
+void
+setTexture(int32 stage, Texture *tex)
+{
+	if(tex == nil || tex->raster == nil){
+		setRasterStage(stage, nil);
+		return;
+	}
+	setRasterStageOnly(stage, tex->raster);
+	setFilterMode(stage, tex->getFilter());
+	setAddressU(stage, tex->getAddressU());
+	setAddressV(stage, tex->getAddressV());
+}
+
+void
+setRenderState(int32 state, void *pvalue)
+{
+	uint32 value = (uint32)(uintptr)pvalue;
+	switch(state){
+	case TEXTURERASTER:
+		setRasterStage(0, (Raster*)pvalue);
+		break;
+	case TEXTUREADDRESS:
+		setAddressU(0, value);
+		setAddressV(0, value);
+		break;
+	case TEXTUREADDRESSU:
+		setAddressU(0, value);
+		break;
+	case TEXTUREADDRESSV:
+		setAddressV(0, value);
+		break;
+	case TEXTUREFILTER:
+		setFilterMode(0, value);
+		break;
+	case VERTEXALPHA:
+		setVertexAlpha(value);
+		break;
+	case SRCBLEND:
+		rwStateCache.srcblend = value;
+		break;
+	case DESTBLEND:
+		rwStateCache.destblend = value;
+		break;
+	case ZTESTENABLE:
+		rwStateCache.ztest = value;
+		break;
+	case ZWRITEENABLE:
+		rwStateCache.zwrite = value ? 1 : 0;
+		break;
+	case FOGENABLE:
+		if(rwStateCache.fogEnable != value){
+			rwStateCache.fogEnable = value;
+			fogStateDirty = true;
+		}
+		break;
+	case FOGCOLOR:{
+		RGBA c;
+		c.red = value;
+		c.green = value>>8;
+		c.blue = value>>16;
+		c.alpha = value>>24;
+		convColor(&uniformDraw.fogColor, &c);
+		uniformDirty[UB_DRAW] = true;
+		break;
+	}
+	case CULLMODE:
+		rwStateCache.cullmode = value;
+		break;
+
+	case STENCILENABLE:
+		rwStateCache.stencilenable = value;
+		break;
+	case STENCILFAIL:
+		rwStateCache.stencilfail = value;
+		break;
+	case STENCILZFAIL:
+		rwStateCache.stencilzfail = value;
+		break;
+	case STENCILPASS:
+		rwStateCache.stencilpass = value;
+		break;
+	case STENCILFUNCTION:
+		rwStateCache.stencilfunc = value;
+		break;
+	case STENCILFUNCTIONREF:
+		rwStateCache.stencilref = value;
+		break;
+	case STENCILFUNCTIONMASK:
+		rwStateCache.stencilmask = value;
+		break;
+	case STENCILFUNCTIONWRITEMASK:
+		rwStateCache.stencilwritemask = value;
+		break;
+
+	case ALPHATESTFUNC:
+		setAlphaTestFunction(value);
+		break;
+	case ALPHATESTREF:
+		if(alphaRef != value/255.0f){
+			alphaRef = value/255.0f;
+			alphaStateDirty = true;
+		}
+		break;
+	case GSALPHATEST:
+		rwStateCache.gsalpha = value;
+		break;
+	case GSALPHATESTREF:
+		rwStateCache.gsalpharef = value;
+	}
+}
+
+void*
+getRenderState(int32 state)
+{
+	uint32 val;
+	RGBA rgba;
+	switch(state){
+	case TEXTURERASTER:
+		return rwStateCache.texstage[0].raster;
+	case TEXTUREADDRESS:
+		if(rwStateCache.texstage[0].addressingU == rwStateCache.texstage[0].addressingV)
+			val = rwStateCache.texstage[0].addressingU;
+		else
+			val = 0;	// invalid
+		break;
+	case TEXTUREADDRESSU:
+		val = rwStateCache.texstage[0].addressingU;
+		break;
+	case TEXTUREADDRESSV:
+		val = rwStateCache.texstage[0].addressingV;
+		break;
+	case TEXTUREFILTER:
+		val = rwStateCache.texstage[0].filter;
+		break;
+	case VERTEXALPHA:
+		val = rwStateCache.vertexAlpha;
+		break;
+	case SRCBLEND:
+		val = rwStateCache.srcblend;
+		break;
+	case DESTBLEND:
+		val = rwStateCache.destblend;
+		break;
+	case ZTESTENABLE:
+		val = rwStateCache.ztest;
+		break;
+	case ZWRITEENABLE:
+		val = rwStateCache.zwrite;
+		break;
+	case FOGENABLE:
+		val = rwStateCache.fogEnable;
+		break;
+	case FOGCOLOR:
+		convColor(&rgba, &uniformDraw.fogColor);
+		val = RWRGBAINT(rgba.red, rgba.green, rgba.blue, rgba.alpha);
+		break;
+	case CULLMODE:
+		val = rwStateCache.cullmode;
+		break;
+	case STENCILENABLE:
+		val = rwStateCache.stencilenable;
+		break;
+	case STENCILFAIL:
+		val = rwStateCache.stencilfail;
+		break;
+	case STENCILZFAIL:
+		val = rwStateCache.stencilzfail;
+		break;
+	case STENCILPASS:
+		val = rwStateCache.stencilpass;
+		break;
+	case STENCILFUNCTION:
+		val = rwStateCache.stencilfunc;
+		break;
+	case STENCILFUNCTIONREF:
+		val = rwStateCache.stencilref;
+		break;
+	case STENCILFUNCTIONMASK:
+		val = rwStateCache.stencilmask;
+		break;
+	case STENCILFUNCTIONWRITEMASK:
+		val = rwStateCache.stencilwritemask;
+		break;
+	case ALPHATESTFUNC:
+		val = rwStateCache.alphaFunc;
+		break;
+	case ALPHATESTREF:
+		val = (uint32)(alphaRef*255.0f);
+		break;
+	case GSALPHATEST:
+		val = rwStateCache.gsalpha;
+		break;
+	case GSALPHATESTREF:
+		val = rwStateCache.gsalpharef;
+		break;
+	default:
+		val = 0;
+	}
+	return (void*)(uintptr)val;
+}
+
+static void
+resetRenderState(void)
+{
+	rwStateCache.alphaFunc = ALPHAGREATEREQUAL;
+	alphaFunc = 0;
+	alphaRef = 10.0f/255.0f;
+	uniformDraw.fogColor = { 1.0f, 1.0f, 1.0f, 1.0f };
+	rwStateCache.fogEnable = 0;
+	rwStateCache.gsalpha = 0;
+	rwStateCache.gsalpharef = 128;
+	rwStateCache.vertexAlpha = 0;
+	rwStateCache.textureAlpha = 0;
+	rwStateCache.alphaTestEnable = 0;
+	rwStateCache.blendEnable = 0;
+	rwStateCache.srcblend = BLENDSRCALPHA;
+	rwStateCache.destblend = BLENDINVSRCALPHA;
+	rwStateCache.zwrite = 1;
+	rwStateCache.ztest = 1;
+	rwStateCache.cullmode = CULLNONE;
+	rwStateCache.stencilenable = 0;
+	rwStateCache.stencilfail = STENCILKEEP;
+	rwStateCache.stencilzfail = STENCILKEEP;
+	rwStateCache.stencilpass = STENCILKEEP;
+	rwStateCache.stencilfunc = STENCILALWAYS;
+	rwStateCache.stencilref = 0;
+	rwStateCache.stencilmask = 0xFFFFFFFF;
+	rwStateCache.stencilwritemask = 0xFFFFFFFF;
+	for(int i = 0; i < MAXNUMSTAGES; i++)
+		rwStateCache.texstage[i].raster = nil;
+	alphaStateDirty = true;
+	fogStateDirty = true;
+	for(int i = 0; i < UB_NUM; i++) uniformDirty[i] = true;
+}
+
+/*
+ * Uniforms
+ */
+
+void
+setWorldMatrix(Matrix *mat)
+{
+	convMatrix(&uniformObject.world, mat);
+	uniformDirty[UB_OBJECT] = true;
+}
+
+int32
+setLights(WorldLights *lightData)
+{
+	int i, n;
+	Light *l;
+	int32 bits;
+
+	uniformObject.ambLight = lightData->ambient;
+	bits = 0;
+	if(lightData->numAmbients)
+		bits |= VSLIGHT_AMBIENT;
+
+	n = 0;
+	for(i = 0; i < lightData->numDirectionals && i < 8; i++){
+		l = lightData->directionals[i];
+		uniformObject.lightParams[n].type = 1.0f;
+		uniformObject.lightColor[n] = l->color;
+		memcpy(&uniformObject.lightDirection[n], &l->getFrame()->getLTM()->at, sizeof(V3d));
+		bits |= VSLIGHT_DIRECT;
+		n++;
+		if(n >= VK_MAX_LIGHTS)
+			goto out;
+	}
+
+	for(i = 0; i < lightData->numLocals; i++){
+		Light *l = lightData->locals[i];
+		switch(l->getType()){
+		case Light::POINT:
+			uniformObject.lightParams[n].type = 2.0f;
+			uniformObject.lightParams[n].radius = l->radius;
+			uniformObject.lightColor[n] = l->color;
+			memcpy(&uniformObject.lightPosition[n], &l->getFrame()->getLTM()->pos, sizeof(V3d));
+			bits |= VSLIGHT_POINT;
+			n++;
+			if(n >= VK_MAX_LIGHTS)
+				goto out;
+			break;
+		case Light::SPOT:
+		case Light::SOFTSPOT:
+			uniformObject.lightParams[n].type = 3.0f;
+			uniformObject.lightParams[n].minusCosAngle = l->minusCosAngle;
+			uniformObject.lightParams[n].radius = l->radius;
+			uniformObject.lightColor[n] = l->color;
+			memcpy(&uniformObject.lightPosition[n], &l->getFrame()->getLTM()->pos, sizeof(V3d));
+			memcpy(&uniformObject.lightDirection[n], &l->getFrame()->getLTM()->at, sizeof(V3d));
+			if(l->getType() == Light::SOFTSPOT)
+				uniformObject.lightParams[n].hardSpot = 0.0f;
+			else
+				uniformObject.lightParams[n].hardSpot = 1.0f;
+			bits |= VSLIGHT_SPOT;
+			n++;
+			if(n >= VK_MAX_LIGHTS)
+				goto out;
+			break;
+		}
+	}
+	uniformObject.lightParams[n].type = 0.0f;
+out:
+	uniformDirty[UB_OBJECT] = true;
+	return bits;
+}
+
+void
+setProjectionMatrix(float32 *mat)
+{
+	memcpy(&uniformScene.proj, mat, 64);
+	uniformDirty[UB_SCENE] = true;
+}
+
+void
+setViewMatrix(float32 *mat)
+{
+	memcpy(&uniformScene.view, mat, 64);
+	uniformDirty[UB_SCENE] = true;
+}
+
+void
+setMaterial(const RGBA &color, const SurfaceProperties &surfaceprops, float extraSurfProp)
+{
+	convColor(&uniformDraw.matColor, &color);
+	uniformDraw.surfProps[0] = surfaceprops.ambient;
+	uniformDraw.surfProps[1] = surfaceprops.specular;
+	uniformDraw.surfProps[2] = surfaceprops.diffuse;
+	uniformDraw.surfProps[3] = extraSurfProp;
+	uniformDirty[UB_DRAW] = true;
+}
+
+static void
+updateStateUniforms(void)
+{
+	if(alphaStateDirty){
+		switch(alphaFunc){
+		case ALPHAALWAYS:
+		default:
+			uniformDraw.alphaRef[0] = -1000.0f;
+			uniformDraw.alphaRef[1] = 1000.0f;
+			break;
+		case ALPHAGREATEREQUAL:
+			uniformDraw.alphaRef[0] = alphaRef;
+			uniformDraw.alphaRef[1] = 1000.0f;
+			break;
+		case ALPHALESS:
+			uniformDraw.alphaRef[0] = -1000.0f;
+			uniformDraw.alphaRef[1] = alphaRef;
+			break;
+		}
+		alphaStateDirty = false;
+		uniformDirty[UB_DRAW] = true;
+	}
+	if(fogStateDirty){
+		uniformDraw.fogData[0] = rwStateCache.fogStart;
+		uniformDraw.fogData[1] = rwStateCache.fogEnd;
+		uniformDraw.fogData[2] = 1.0f/(rwStateCache.fogStart - rwStateCache.fogEnd);
+		uniformDraw.fogData[3] = rwStateCache.fogEnable ? 0.0f : 1.0f;
+		fogStateDirty = false;
+		uniformDirty[UB_DRAW] = true;
+	}
+}
+
+/*
+ * Camera matrices (from gl3device.cpp beginUpdate)
+ */
+
+void
+beginUpdateMatrices(Camera *cam)
+{
+	float view[16], proj[16];
+	Matrix inv;
+	Matrix::invert(&inv, cam->getFrame()->getLTM());
+	// Since we're looking into positive Z,
+	// flip X to ge a left handed view space.
+	view[0]  = -inv.right.x;
+	view[1]  =  inv.right.y;
+	view[2]  =  inv.right.z;
+	view[3]  =  0.0f;
+	view[4]  = -inv.up.x;
+	view[5]  =  inv.up.y;
+	view[6]  =  inv.up.z;
+	view[7]  =  0.0f;
+	view[8]  =  -inv.at.x;
+	view[9]  =   inv.at.y;
+	view[10] =  inv.at.z;
+	view[11] =  0.0f;
+	view[12] = -inv.pos.x;
+	view[13] =  inv.pos.y;
+	view[14] =  inv.pos.z;
+	view[15] =  1.0f;
+	memcpy(&cam->devView, &view, sizeof(RawMatrix));
+	setViewMatrix(view);
+
+	float32 invwx = 1.0f/cam->viewWindow.x;
+	float32 invwy = 1.0f/cam->viewWindow.y;
+	float32 invz = 1.0f/(cam->farPlane-cam->nearPlane);
+
+	proj[0] = invwx;
+	proj[1] = 0.0f;
+	proj[2] = 0.0f;
+	proj[3] = 0.0f;
+
+	proj[4] = 0.0f;
+	proj[5] = invwy;
+	proj[6] = 0.0f;
+	proj[7] = 0.0f;
+
+	proj[8] = cam->viewOffset.x*invwx;
+	proj[9] = cam->viewOffset.y*invwy;
+	proj[12] = -proj[8];
+	proj[13] = -proj[9];
+	if(cam->projection == Camera::PERSPECTIVE){
+		proj[10] = (cam->farPlane+cam->nearPlane)*invz;
+		proj[11] = 1.0f;
+
+		proj[14] = -2.0f*cam->nearPlane*cam->farPlane*invz;
+		proj[15] = 0.0f;
+	}else{
+		proj[10] = 2.0f*invz;
+		proj[11] = 0.0f;
+
+		proj[14] = -(cam->farPlane+cam->nearPlane)*invz;
+		proj[15] = 1.0f;
+	}
+	memcpy(&cam->devProj, &proj, sizeof(RawMatrix));
+	setProjectionMatrix(proj);
+
+	if(rwStateCache.fogStart != cam->fogPlane){
+		rwStateCache.fogStart = cam->fogPlane;
+		fogStateDirty = true;
+	}
+	if(rwStateCache.fogEnd != cam->farPlane){
+		rwStateCache.fogEnd = cam->farPlane;
+		fogStateDirty = true;
+	}
+}
+
+/*
+ * Shaders
+ */
+
+Shader *currentShader;
+Shader *defaultShader, *defaultShader_noAT;
+Shader *defaultShader_fullLight, *defaultShader_fullLight_noAT;
+Shader *im2dShader, *im3dShader;
+Shader *skinShader, *skinShader_noAT, *skinShader_fullLight, *skinShader_fullLight_noAT;
+Shader *envShader, *envShader_noAT, *envShader_fullLight, *envShader_fullLight_noAT;
+Shader *im2dOverrideShader;
+
+static Shader shaders[SH_NUM];
+
+void
+Shader::use(void)
+{
+	currentShader = this;
+}
+
+static VkShaderModule
+makeModule(const uint32_t *code, size_t size)
+{
+	VkShaderModuleCreateInfo ci = {};
+	ci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+	ci.codeSize = size;
+	ci.pCode = code;
+	VkShaderModule m;
+	VKCHECK(vkCreateShaderModule(vkGlobals.device, &ci, nil, &m));
+	return m;
+}
+
+#define MOD(x) makeModule(x, sizeof(x))
+
+void
+vkCreateShaders(void)
+{
+	VkShaderModule def = MOD(spv_default_vs);
+	VkShaderModule defFL = MOD(spv_default_fl_vs);
+	VkShaderModule skin = MOD(spv_skin_vs);
+	VkShaderModule skinFL = MOD(spv_skin_fl_vs);
+	VkShaderModule env = MOD(spv_env_vs);
+	VkShaderModule envFL = MOD(spv_env_fl_vs);
+	VkShaderModule im2d = MOD(spv_im2d_vs);
+	VkShaderModule im3d = MOD(spv_im3d_vs);
+	VkShaderModule simple = MOD(spv_simple_fs);
+	VkShaderModule simpleNoAT = MOD(spv_simple_noat_fs);
+	VkShaderModule envfs = MOD(spv_env_fs);
+	VkShaderModule envfsNoAT = MOD(spv_env_noat_fs);
+
+	const uint32 IN_DEFAULT = 1<<0 | 1<<1 | 1<<2 | 1<<5;
+	const uint32 IN_SKIN = IN_DEFAULT | 1<<3 | 1<<4;
+	const uint32 IN_IM = 1<<0 | 1<<2 | 1<<5;
+	struct { VkShaderModule vs, fs; uint32 in; } defs[SH_NUM] = {
+		{ def, simple, IN_DEFAULT }, { def, simpleNoAT, IN_DEFAULT },
+		{ defFL, simple, IN_DEFAULT }, { defFL, simpleNoAT, IN_DEFAULT },
+		{ skin, simple, IN_SKIN }, { skin, simpleNoAT, IN_SKIN },
+		{ skinFL, simple, IN_SKIN }, { skinFL, simpleNoAT, IN_SKIN },
+		{ env, envfs, IN_DEFAULT }, { env, envfsNoAT, IN_DEFAULT },
+		{ envFL, envfs, IN_DEFAULT }, { envFL, envfsNoAT, IN_DEFAULT },
+		{ im2d, simple, IN_IM },
+		{ im3d, simple, IN_IM },
+	};
+	for(int i = 0; i < SH_NUM; i++){
+		shaders[i].id = i;
+		shaders[i].vs = defs[i].vs;
+		shaders[i].fs = defs[i].fs;
+		shaders[i].inputMask = defs[i].in;
+	}
+	defaultShader = &shaders[SH_DEFAULT];
+	defaultShader_noAT = &shaders[SH_DEFAULT_NOAT];
+	defaultShader_fullLight = &shaders[SH_DEFAULT_FL];
+	defaultShader_fullLight_noAT = &shaders[SH_DEFAULT_FL_NOAT];
+	skinShader = &shaders[SH_SKIN];
+	skinShader_noAT = &shaders[SH_SKIN_NOAT];
+	skinShader_fullLight = &shaders[SH_SKIN_FL];
+	skinShader_fullLight_noAT = &shaders[SH_SKIN_FL_NOAT];
+	envShader = &shaders[SH_ENV];
+	envShader_noAT = &shaders[SH_ENV_NOAT];
+	envShader_fullLight = &shaders[SH_ENV_FL];
+	envShader_fullLight_noAT = &shaders[SH_ENV_FL_NOAT];
+	im2dShader = &shaders[SH_IM2D];
+	im3dShader = &shaders[SH_IM3D];
+	currentShader = defaultShader;
+
+	resetRenderState();
+}
+
+void
+vkDestroyShaders(void)
+{
+	std::vector<VkShaderModule> mods;
+	for(int i = 0; i < SH_NUM; i++){
+		mods.push_back(shaders[i].vs);
+		mods.push_back(shaders[i].fs);
+	}
+	for(size_t i = 0; i < mods.size(); i++){
+		if(mods[i] == VK_NULL_HANDLE) continue;
+		VkShaderModule m = mods[i];
+		vkDestroyShaderModule(vkGlobals.device, m, nil);
+		for(size_t j = i; j < mods.size(); j++)
+			if(mods[j] == m) mods[j] = VK_NULL_HANDLE;
+	}
+}
+
+/*
+ * Vertex layouts
+ */
+
+struct VertexLayout
+{
+	AttribDesc attribs[16];
+	int32 numAttribs;
+};
+static std::vector<VertexLayout> vertexLayouts;
+
+int32
+vkRegisterVertexLayout(AttribDesc *attribs, int32 numAttribs)
+{
+	assert(numAttribs <= 16);
+	for(size_t i = 0; i < vertexLayouts.size(); i++){
+		VertexLayout &l = vertexLayouts[i];
+		if(l.numAttribs == numAttribs &&
+		   memcmp(l.attribs, attribs, numAttribs*sizeof(AttribDesc)) == 0)
+			return i;
+	}
+	VertexLayout l;
+	memset(&l, 0, sizeof(l));
+	memcpy(l.attribs, attribs, numAttribs*sizeof(AttribDesc));
+	l.numAttribs = numAttribs;
+	vertexLayouts.push_back(l);
+	assert(vertexLayouts.size() < 256);
+	return vertexLayouts.size()-1;
+}
+
+/*
+ * Pipelines
+ */
+
+static std::unordered_map<uint64, VkPipeline> pipelines;
+
+static VkBlendFactor blendMap[] = {
+	VK_BLEND_FACTOR_ZERO,	// actually invalid
+	VK_BLEND_FACTOR_ZERO,
+	VK_BLEND_FACTOR_ONE,
+	VK_BLEND_FACTOR_SRC_COLOR,
+	VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR,
+	VK_BLEND_FACTOR_SRC_ALPHA,
+	VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+	VK_BLEND_FACTOR_DST_ALPHA,
+	VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA,
+	VK_BLEND_FACTOR_DST_COLOR,
+	VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR,
+	VK_BLEND_FACTOR_SRC_ALPHA_SATURATE,
+};
+
+static VkStencilOp stencilOpMap[] = {
+	VK_STENCIL_OP_KEEP,	// actually invalid
+	VK_STENCIL_OP_KEEP,
+	VK_STENCIL_OP_ZERO,
+	VK_STENCIL_OP_REPLACE,
+	VK_STENCIL_OP_INCREMENT_AND_CLAMP,
+	VK_STENCIL_OP_DECREMENT_AND_CLAMP,
+	VK_STENCIL_OP_INVERT,
+	VK_STENCIL_OP_INCREMENT_AND_WRAP,
+	VK_STENCIL_OP_DECREMENT_AND_WRAP
+};
+
+static VkCompareOp stencilFuncMap[] = {
+	VK_COMPARE_OP_NEVER,	// actually invalid
+	VK_COMPARE_OP_NEVER,
+	VK_COMPARE_OP_LESS,
+	VK_COMPARE_OP_EQUAL,
+	VK_COMPARE_OP_LESS_OR_EQUAL,
+	VK_COMPARE_OP_GREATER,
+	VK_COMPARE_OP_NOT_EQUAL,
+	VK_COMPARE_OP_GREATER_OR_EQUAL,
+	VK_COMPARE_OP_ALWAYS
+};
+
+// pipeline key bits
+struct PipeKey
+{
+	uint32 shader : 5;
+	uint32 topology : 3;
+	uint32 layout : 8;
+	uint32 blend : 1;
+	uint32 src : 4;
+	uint32 dst : 4;
+	uint32 ztest : 1;
+	uint32 zwrite : 1;
+	uint32 cull : 2;
+	uint32 stencil : 1;
+	// stencil state, only meaningful with stencil == 1
+	uint32 sfunc : 4;
+	uint32 sfail : 4;
+	uint32 szfail : 4;
+	uint32 spass : 4;
+};
+
+static uint64
+keyToInt(const PipeKey &k)
+{
+	uint64 v = 0;
+	memcpy(&v, &k, sizeof(k) < 8 ? sizeof(k) : 8);
+	return v;
+}
+
+static VkPipeline
+createPipeline(const PipeKey &k)
+{
+	Shader *sh = &shaders[k.shader];
+	VertexLayout &vl = vertexLayouts[k.layout];
+
+	VkPipelineShaderStageCreateInfo stages[2] = {};
+	stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+	stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+	stages[0].module = sh->vs;
+	stages[0].pName = "main";
+	stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+	stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+	stages[1].module = sh->fs;
+	stages[1].pName = "main";
+
+	// binding 0: the vertex data, binding 1: GL default attribute value
+	VkVertexInputBindingDescription bind[2];
+	bind[0].binding = 0;
+	bind[0].stride = vl.numAttribs ? vl.attribs[0].stride : 0;
+	bind[0].inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
+	bind[1].binding = 1;
+	bind[1].stride = 16;
+	bind[1].inputRate = VK_VERTEX_INPUT_RATE_INSTANCE;
+	VkVertexInputAttributeDescription attr[16];
+	uint32 numAttr = 0;
+	uint32 have = 0;
+	for(int i = 0; i < vl.numAttribs; i++){
+		AttribDesc *a = &vl.attribs[i];
+		if((sh->inputMask & (1<<a->index)) == 0)
+			continue;
+		attr[numAttr].location = a->index;
+		attr[numAttr].binding = 0;
+		attr[numAttr].format = (VkFormat)a->type;
+		attr[numAttr].offset = a->offset;
+		numAttr++;
+		have |= 1<<a->index;
+	}
+	bool needDummy = false;
+	for(uint32 loc = 0; loc < 16; loc++){
+		if((sh->inputMask & (1<<loc)) == 0 || (have & (1<<loc)))
+			continue;
+		attr[numAttr].location = loc;
+		attr[numAttr].binding = 1;
+		// indices are the only integer input; zero them
+		attr[numAttr].format = loc == ATTRIB_INDICES ? VK_FORMAT_R32G32B32A32_UINT : VK_FORMAT_R32G32B32A32_SFLOAT;
+		attr[numAttr].offset = loc == ATTRIB_INDICES ? 16 : 0;
+		numAttr++;
+		needDummy = true;
+	}
+	VkPipelineVertexInputStateCreateInfo vi = {};
+	vi.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+	vi.vertexBindingDescriptionCount = needDummy ? 2 : 1;
+	vi.pVertexBindingDescriptions = bind;
+	vi.vertexAttributeDescriptionCount = numAttr;
+	vi.pVertexAttributeDescriptions = attr;
+
+	VkPipelineInputAssemblyStateCreateInfo ia = {};
+	ia.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+	ia.topology = (VkPrimitiveTopology)k.topology;
+
+	VkPipelineViewportStateCreateInfo vp = {};
+	vp.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+	vp.viewportCount = 1;
+	vp.scissorCount = 1;
+
+	VkPipelineRasterizationStateCreateInfo rs = {};
+	rs.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+	rs.polygonMode = VK_POLYGON_MODE_FILL;
+	rs.cullMode = k.cull == 0 ? VK_CULL_MODE_NONE :
+		k.cull == 1 ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_FRONT_BIT;
+	// with the negative viewport height this matches GL
+	rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+	rs.lineWidth = 1.0f;
+
+	VkPipelineMultisampleStateCreateInfo ms = {};
+	ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+	ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+
+	VkPipelineDepthStencilStateCreateInfo ds = {};
+	ds.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+	// RW: no z test but z write means test always
+	ds.depthTestEnable = k.ztest || k.zwrite;
+	ds.depthWriteEnable = k.zwrite;
+	ds.depthCompareOp = k.ztest ? VK_COMPARE_OP_LESS_OR_EQUAL : VK_COMPARE_OP_ALWAYS;
+	ds.stencilTestEnable = k.stencil;
+	VkStencilOpState so = {};
+	so.failOp = stencilOpMap[k.sfail];
+	so.passOp = stencilOpMap[k.spass];
+	so.depthFailOp = stencilOpMap[k.szfail];
+	so.compareOp = stencilFuncMap[k.sfunc];
+	ds.front = so;
+	ds.back = so;
+
+	VkPipelineColorBlendAttachmentState cba = {};
+	cba.blendEnable = k.blend;
+	cba.srcColorBlendFactor = blendMap[k.src];
+	cba.dstColorBlendFactor = blendMap[k.dst];
+	cba.colorBlendOp = VK_BLEND_OP_ADD;
+	cba.srcAlphaBlendFactor = blendMap[k.src];
+	cba.dstAlphaBlendFactor = blendMap[k.dst];
+	cba.alphaBlendOp = VK_BLEND_OP_ADD;
+	cba.colorWriteMask = 0xF;
+	VkPipelineColorBlendStateCreateInfo cb = {};
+	cb.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+	cb.attachmentCount = 1;
+	cb.pAttachments = &cba;
+
+	VkDynamicState dyn[] = {
+		VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR,
+		VK_DYNAMIC_STATE_STENCIL_REFERENCE, VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK,
+		VK_DYNAMIC_STATE_STENCIL_WRITE_MASK
+	};
+	VkPipelineDynamicStateCreateInfo dy = {};
+	dy.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+	dy.dynamicStateCount = 5;
+	dy.pDynamicStates = dyn;
+
+	VkGraphicsPipelineCreateInfo pci = {};
+	pci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+	pci.stageCount = 2;
+	pci.pStages = stages;
+	pci.pVertexInputState = &vi;
+	pci.pInputAssemblyState = &ia;
+	pci.pViewportState = &vp;
+	pci.pRasterizationState = &rs;
+	pci.pMultisampleState = &ms;
+	pci.pDepthStencilState = &ds;
+	pci.pColorBlendState = &cb;
+	pci.pDynamicState = &dy;
+	pci.layout = vkGlobals.pipeLayout;
+	pci.renderPass = vkGlobals.renderPass;
+	pci.subpass = 0;
+	VkPipeline p;
+	VKCHECK(vkCreateGraphicsPipelines(vkGlobals.device, vkGlobals.pipeCache, 1, &pci, nil, &p));
+	return p;
+}
+
+void
+vkDestroyPipelines(void)
+{
+	for(auto &kv : pipelines)
+		vkDestroyPipeline(vkGlobals.device, kv.second, nil);
+	pipelines.clear();
+}
+
+/*
+ * Drawing
+ */
+
+static VkPipeline boundPipeline;
+static VkDescriptorSet boundUboSet;
+static uint32 uboOffsets[UB_NUM];
+static bool uboOffsetsDirty;
+static VkBuffer boundVbuf, boundIbuf;
+static VkDeviceSize boundVoff, boundIoff;
+static uint32 boundStencilRef, boundStencilMask, boundStencilWriteMask;
+static VkViewport curViewport;
+
+// called when the render pass begins: nothing is bound in a new command buffer
+void
+vkResetDrawState(void)
+{
+	boundPipeline = VK_NULL_HANDLE;
+	boundUboSet = VK_NULL_HANDLE;
+	boundTexSet[0] = boundTexSet[1] = VK_NULL_HANDLE;
+	texDirty[0] = texDirty[1] = true;
+	boundVbuf = boundIbuf = VK_NULL_HANDLE;
+	boundStencilRef = boundStencilMask = boundStencilWriteMask = ~0u;
+	for(int i = 0; i < UB_NUM; i++) uniformDirty[i] = true;
+	uboOffsetsDirty = true;
+	VkCommandBuffer cmd = vkGetDrawCmd();
+	VkBuffer dummy = vkGlobals.dummyVbuf;
+	VkDeviceSize zero = 0;
+	vkCmdBindVertexBuffers(cmd, 1, 1, &dummy, &zero);
+	vkCmdSetViewport(cmd, 0, 1, &curViewport);
+}
+
+void
+vkSetViewportRect(int x, int y, int w, int h)
+{
+	// negative height flips y to match GL
+	curViewport.x = x;
+	curViewport.y = y + h;
+	curViewport.width = w;
+	curViewport.height = -h;
+	curViewport.minDepth = 0.0f;
+	curViewport.maxDepth = 1.0f;
+	VkCommandBuffer cmd = vkGetDrawCmd();
+	vkCmdSetViewport(cmd, 0, 1, &curViewport);
+	VkRect2D sc;
+	sc.offset = { x < 0 ? 0 : x, y < 0 ? 0 : y };
+	sc.extent = { (uint32)w, (uint32)h };
+	vkCmdSetScissor(cmd, 0, 1, &sc);
+}
+
+void
+vkSetVertexBuffers(VkBuffer vbuf, VkDeviceSize voff, VkBuffer ibuf, VkDeviceSize ioff)
+{
+	VkCommandBuffer cmd = vkGetDrawCmd();
+	if(vbuf != boundVbuf || voff != boundVoff){
+		vkCmdBindVertexBuffers(cmd, 0, 1, &vbuf, &voff);
+		boundVbuf = vbuf;
+		boundVoff = voff;
+	}
+	if(ibuf && (ibuf != boundIbuf || ioff != boundIoff)){
+		vkCmdBindIndexBuffer(cmd, ibuf, ioff, VK_INDEX_TYPE_UINT16);
+		boundIbuf = ibuf;
+		boundIoff = ioff;
+	}
+}
+
+static uint32
+samplerKey(int stage)
+{
+	RwRasterStateCache *ts = &rwStateCache.texstage[stage];
+	return ts->filter | ts->addressingU<<4 | ts->addressingV<<8;
+}
+
+static void
+flushUniforms(VkCommandBuffer cmd)
+{
+	static const uint32 sizes[UB_NUM] = {
+		sizeof(UniformScene), sizeof(UniformObject),
+		sizeof(UniformDraw), sizeof(UniformBones)
+	};
+	const void *data[UB_NUM] = { &uniformScene, &uniformObject, &uniformDraw, &uniformBones };
+	uint32 align = vkGlobals.props.limits.minUniformBufferOffsetAlignment;
+	if(align < 16) align = 16;
+
+	updateStateUniforms();
+	// writing a block can move the ring to a new buffer which
+	// makes everything dirty again
+	for(;;){
+		VkDescriptorSet set = VK_NULL_HANDLE;
+		bool restart = false;
+		for(int i = 0; i < UB_NUM; i++){
+			if(!uniformDirty[i])
+				continue;
+			VkBuffer buf;
+			VkDeviceSize off;
+			VkDescriptorSet before = vkCurrentUboSet();
+			void *dst = vkRingAlloc(sizes[i], align, &buf, &off);
+			if(vkCurrentUboSet() != before && i != 0){
+				restart = true;
+				break;
+			}
+			memcpy(dst, data[i], sizes[i]);
+			uniformDirty[i] = false;
+			uboOffsets[i] = off;
+			uboOffsetsDirty = true;
+		}
+		if(restart)
+			continue;
+		set = vkCurrentUboSet();
+		if(set != boundUboSet || uboOffsetsDirty){
+			vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vkGlobals.pipeLayout,
+				0, 1, &set, UB_NUM, uboOffsets);
+			boundUboSet = set;
+			uboOffsetsDirty = false;
+		}
+		break;
+	}
+}
+
+static void
+flushTextures(VkCommandBuffer cmd, int numStages)
+{
+	for(int i = 0; i < numStages; i++){
+		if(!texDirty[i] && boundTexSet[i])
+			continue;
+		Raster *r = rwStateCache.texstage[i].raster;
+		VkDescriptorSet set = r ? vkGetRasterSet(r, samplerKey(i)) : vkGetWhiteSet();
+		if(set != boundTexSet[i]){
+			vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vkGlobals.pipeLayout,
+				1+i, 1, &set, 0, nil);
+			boundTexSet[i] = set;
+		}
+		texDirty[i] = false;
+	}
+}
+
+static int32 lastDrawLayout = -1;
+
+void
+vkDraw(VkPrimitiveTopology topo, int32 layout, uint32 count, uint32 first, bool indexed)
+{
+	if(!vkBeginRendering())
+		return;
+	VkCommandBuffer cmd = vkGetDrawCmd();
+	Shader *sh = currentShader;
+
+	PipeKey k;
+	memset(&k, 0, sizeof(k));
+	k.shader = sh->id;
+	k.topology = topo;
+	k.layout = layout;
+	k.blend = rwStateCache.blendEnable ? 1 : 0;
+	if(k.blend){
+		k.src = rwStateCache.srcblend;
+		k.dst = rwStateCache.destblend;
+	}
+	k.ztest = rwStateCache.ztest ? 1 : 0;
+	k.zwrite = rwStateCache.zwrite ? 1 : 0;
+	k.cull = rwStateCache.cullmode == CULLBACK ? 1 :
+		rwStateCache.cullmode == CULLFRONT ? 2 : 0;
+	k.stencil = rwStateCache.stencilenable ? 1 : 0;
+	if(k.stencil){
+		k.sfunc = rwStateCache.stencilfunc;
+		k.sfail = rwStateCache.stencilfail;
+		k.szfail = rwStateCache.stencilzfail;
+		k.spass = rwStateCache.stencilpass;
+	}
+	uint64 key = keyToInt(k);
+	VkPipeline p;
+	auto it = pipelines.find(key);
+	if(it == pipelines.end()){
+		p = createPipeline(k);
+		pipelines[key] = p;
+	}else
+		p = it->second;
+	if(p != boundPipeline){
+		vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+		boundPipeline = p;
+	}
+	if(k.stencil){
+		if(boundStencilRef != rwStateCache.stencilref){
+			vkCmdSetStencilReference(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, rwStateCache.stencilref);
+			boundStencilRef = rwStateCache.stencilref;
+		}
+		if(boundStencilMask != rwStateCache.stencilmask){
+			vkCmdSetStencilCompareMask(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, rwStateCache.stencilmask);
+			boundStencilMask = rwStateCache.stencilmask;
+		}
+		if(boundStencilWriteMask != rwStateCache.stencilwritemask){
+			vkCmdSetStencilWriteMask(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, rwStateCache.stencilwritemask);
+			boundStencilWriteMask = rwStateCache.stencilwritemask;
+		}
+	}else if(boundStencilRef == ~0u){
+		// pipelines declare these dynamic, so they need some value
+		vkCmdSetStencilReference(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, 0);
+		vkCmdSetStencilCompareMask(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, ~0u);
+		vkCmdSetStencilWriteMask(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, ~0u);
+		boundStencilRef = 0;
+		boundStencilMask = boundStencilWriteMask = ~0u;
+	}
+
+	flushUniforms(cmd);
+	bool env = sh->id >= SH_ENV && sh->id <= SH_ENV_FL_NOAT;
+	flushTextures(cmd, env ? 2 : 1);
+
+	if(indexed)
+		vkCmdDrawIndexed(cmd, count, 1, first, 0, 0);
+	else
+		vkCmdDraw(cmd, count, 1, first, 0);
+	lastDrawLayout = layout;
+}
+
+}
+}
+
+#endif

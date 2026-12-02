@@ -59,6 +59,8 @@ if(NOT COMMAND librw_platform_target)
     endfunction()
 endif()
 
+option(LIBRW_GL3_VULKAN "Implement the GL3 platform with Vulkan instead of OpenGL (SDL2 only)" OFF)
+
 include(CMakeDependentOption)
 
 option(LIBRW_TOOLS "Build librw tools" ${librw_MAINPROJECT})

@@ -1,5 +1,7 @@
 #ifdef RW_GL3
+#ifndef RW_VULKAN
 #include "glad/glad.h"
+#endif
 #ifdef LIBRW_SDL2
 #include <SDL.h>
 #elif defined(LIBRW_SDL3)
@@ -97,6 +99,9 @@ struct InstanceDataHeader : rw::InstanceDataHeader
 
 	uint32      ibo;
 	uint32      vbo;		// or 2?
+#ifdef RW_VULKAN
+	struct VkGeoBuffers *vk;	// GPU buffers, see vulkan/rwvkimpl.h
+#endif
 #ifdef RW_GL_USE_VAOS
 	uint32      vao;
 #endif
@@ -279,6 +284,9 @@ struct Gl3Raster
 	uint32 fbo;		// used for camera texture only!
 	Raster *fboMate;	// color or zbuffer raster mate of this one
 	RasterLevels *backingStore;	// if we can't read back GPU memory but have to
+#ifdef RW_VULKAN
+	struct VkRasterData *vk;	// see vulkan/rwvkimpl.h
+#endif
 };
 
 struct Gl3Caps

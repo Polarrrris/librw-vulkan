@@ -148,7 +148,32 @@ set_target_properties(librw
         PREFIX ""
 )
 
-if(LIBRW_PLATFORM_GL3)
+if(LIBRW_PLATFORM_GL3 AND LIBRW_GL3_VULKAN)
+    if(NOT LIBRW_GL3_GFXLIB STREQUAL "SDL2")
+        message(FATAL_ERROR "LIBRW_GL3_VULKAN needs LIBRW_GL3_GFXLIB=SDL2")
+    endif()
+    # the GL implementation files are replaced by vulkan/
+    set_source_files_properties(
+        gl/gl3.cpp gl/gl3device.cpp gl/gl3immed.cpp gl/gl3matfx.cpp gl/gl3pipe.cpp
+        gl/gl3raster.cpp gl/gl3render.cpp gl/gl3shader.cpp gl/gl3skin.cpp gl/glad/glad.c
+        PROPERTIES HEADER_FILE_ONLY TRUE)
+    target_sources(librw PRIVATE
+        vulkan/rwvkimpl.h
+        vulkan/vkdevice.cpp
+        vulkan/vkdraw.cpp
+        vulkan/vkraster.cpp
+        vulkan/vkpipe.cpp
+        vulkan/vkimmed.cpp
+        vulkan/vkvma.cpp
+    )
+    target_include_directories(librw PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/ext/include")
+    target_compile_definitions(librw PUBLIC RW_VULKAN)
+    find_package(SDL2 REQUIRED)
+    target_compile_definitions(librw PUBLIC LIBRW_SDL2)
+    target_link_libraries(librw PUBLIC SDL2::SDL2)
+    find_library(VULKAN_LIBRARY NAMES vulkan libvulkan.so.1 REQUIRED)
+    target_link_libraries(librw PRIVATE ${VULKAN_LIBRARY})
+elseif(LIBRW_PLATFORM_GL3)
     if (LIBRW_GL3_GFXLIB STREQUAL "GLFW")
         if (NOT TARGET glfw)
             find_package(glfw3 REQUIRED)
