@@ -57,6 +57,7 @@ struct VkShaderData
 	uint32 blockSize;
 	std::vector<GenericEntry> entries;
 	int32 resolvedUniforms;	// registry size the entries were resolved against
+	uint64 hash;		// of the sources, identifies runtime compiled shaders across runs
 	Shader *shader;
 };
 VkShaderData *vkGetShaderData(int32 id);
@@ -67,6 +68,12 @@ void vkPackGenericUniforms(VkShaderData *sd, uint8 *dst);
 void vkResolveShaderUniforms(Shader *sh);
 void vkRegisterBuiltinUniforms(void);
 void vkShutdownShaderCompiler(void);
+const char *vkCacheDir(void);	// for files that persist across runs, created on demand
+// pipelines persist across runs: the driver's pipeline cache and the list of pipelines used
+void vkLoadPipelineCacheData(std::vector<uint8> *data);
+void vkSavePipelineState(void);
+void vkPipelineStateTick(void);	// once per frame, saves now and then
+void vkPrewarmPipelines(VkShaderData *sd);	// nil: the built-in shaders
 
 extern Shader *im2dShader, *im3dShader;
 extern Shader *skinShader, *skinShader_noAT, *skinShader_fullLight, *skinShader_fullLight_noAT;

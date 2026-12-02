@@ -1293,6 +1293,7 @@ showRaster(Raster *raster, uint32 flags)
 		return;
 	debugDump();
 	submitFrame(true);
+	vkPipelineStateTick();
 }
 
 // Swapchain image as transfer source, outside of a render pass. Returns false if there's nothing.
@@ -1753,7 +1754,15 @@ createLayoutsAndPools(void)
 
 	VkPipelineCacheCreateInfo pcci = {};
 	pcci.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
-	VKCHECK(vkCreatePipelineCache(vkGlobals.device, &pcci, nil, &vkGlobals.pipeCache));
+	std::vector<uint8> cacheData;
+	vkLoadPipelineCacheData(&cacheData);
+	pcci.initialDataSize = cacheData.size();
+	pcci.pInitialData = cacheData.empty() ? nil : cacheData.data();
+	if(vkCreatePipelineCache(vkGlobals.device, &pcci, nil, &vkGlobals.pipeCache) != VK_SUCCESS){
+		pcci.initialDataSize = 0;
+		pcci.pInitialData = nil;
+		VKCHECK(vkCreatePipelineCache(vkGlobals.device, &pcci, nil, &vkGlobals.pipeCache));
+	}
 
 	// dummy vertex data for attributes a mesh doesn't have:
 	// GL's default attribute value (0,0,0,1)
@@ -1783,6 +1792,7 @@ initVulkan(void)
 	vkCreateWhiteTexture();
 	openIm2D();
 	openIm3D();
+	vkPrewarmPipelines(nil);
 	return 1;
 }
 
@@ -1792,6 +1802,7 @@ termVulkan(void)
 	if(frameActive)
 		submitFrame(false);
 	VKCHECK(vkDeviceWaitIdle(vkGlobals.device));
+	vkSavePipelineState();
 	for(int i = 0; i < VK_NUM_FRAMES; i++)
 		freeGarbage(&frames[i]);
 	closeIm3D();

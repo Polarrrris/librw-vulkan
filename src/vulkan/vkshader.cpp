@@ -451,11 +451,24 @@ hashSource(const std::string &vs, const std::string &fs)
 	return h;
 }
 
+const char*
+vkCacheDir(void)
+{
+	static bool made;
+	const char *d = getenv("RW_VK_CACHE_DIR");
+	if(d == nil)
+		d = "vkcache";
+	if(!made){
+		mkdir(d, 0755);
+		made = true;
+	}
+	return d;
+}
+
 static std::string
 cacheDir(void)
 {
-	const char *d = getenv("RW_VK_CACHE_DIR");
-	return d ? d : "vkcache";
+	return vkCacheDir();
 }
 
 static std::string
@@ -500,7 +513,6 @@ loadCached(uint64 hash, CompiledShader *out)
 static void
 storeCached(uint64 hash, CompiledShader *c)
 {
-	mkdir(cacheDir().c_str(), 0755);
 	std::string path = cachePath(hash);
 	std::string tmp = path + ".tmp";
 	FILE *f = fopen(tmp.c_str(), "wb");
@@ -577,6 +589,7 @@ Shader::create(const char **vsrc, const char **fsrc)
 	sd->blockSize = c.blockSize;
 	sd->entries = c.entries;
 	sd->resolvedUniforms = -1;
+	sd->hash = hash;
 	if(vkAllocShaderId(sd) < 0){
 		fprintf(stderr, "librw vulkan: too many shaders\n");
 		vkDestroyShaderModule(vkGlobals.device, sd->vs, nil);
@@ -594,6 +607,7 @@ Shader::create(const char **vsrc, const char **fsrc)
 	sh->vk = sd;
 	sd->shader = sh;
 	vkResolveShaderUniforms(sh);
+	vkPrewarmPipelines(sd);
 	return sh;
 }
 

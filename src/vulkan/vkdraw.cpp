@@ -5,6 +5,7 @@
 #include <assert.h>
 #include <vector>
 #include <unordered_map>
+#include <string>
 
 #include "../rwbase.h"
 #include "../rwerror.h"
@@ -1117,6 +1118,201 @@ createPipeline(const PipeKey &k)
 	return p;
 }
 
+/*
+ * Persistent pipelines: the driver's cache (pipelines.bin) and what pipelines were
+ * used (pipelines.keys), so they can all be created at startup instead of in the
+ * middle of a frame. Shader ids and layout indices aren't stable across runs, so
+ * records name shaders by built-in id or source hash and contain the vertex layout.
+ */
+
+struct PipeRecord
+{
+	uint64 shaderHash;	// 0: built-in
+	uint32 builtinId;
+	uint32 numAttribs;
+	uint64 keyBits;		// PipeKey with shader and layout 0
+	AttribDesc attribs[16];
+};
+enum { PIPEREC_MAGIC = 0x50524b56, PIPEREC_VERSION = 1, MAX_PIPERECS = 8192 };	// "VKRP"
+
+static std::vector<PipeRecord> pipeRecords;
+static bool pipeRecordsLoaded;
+static int32 newPipelines;	// since the last save
+static int32 framesSinceSave;
+
+static std::string
+cacheFile(const char *name)
+{
+	return std::string(vkCacheDir()) + "/" + name;
+}
+
+static bool
+readFile(const std::string &path, std::vector<uint8> *data)
+{
+	FILE *f = fopen(path.c_str(), "rb");
+	if(f == nil)
+		return false;
+	fseek(f, 0, SEEK_END);
+	long sz = ftell(f);
+	fseek(f, 0, SEEK_SET);
+	bool ok = sz > 0;
+	if(ok){
+		data->resize(sz);
+		ok = fread(data->data(), 1, sz, f) == (size_t)sz;
+	}
+	fclose(f);
+	return ok;
+}
+
+static bool
+writeFile(const std::string &path, const void *data, size_t size)
+{
+	std::string tmp = path + ".tmp";
+	FILE *f = fopen(tmp.c_str(), "wb");
+	if(f == nil)
+		return false;
+	bool ok = fwrite(data, 1, size, f) == size;
+	ok = fclose(f) == 0 && ok;
+	if(ok)
+		ok = rename(tmp.c_str(), path.c_str()) == 0;
+	else
+		remove(tmp.c_str());
+	return ok;
+}
+
+// header of VkPipelineCache data, checked so a cache from another GPU/driver isn't passed on
+void
+vkLoadPipelineCacheData(std::vector<uint8> *data)
+{
+	data->clear();
+	if(!readFile(cacheFile("pipelines.bin"), data))
+		return;
+	if(data->size() < 16 + VK_UUID_SIZE){
+		data->clear();
+		return;
+	}
+	uint32 hdr[4];
+	memcpy(hdr, data->data(), 16);
+	if(hdr[0] < 16 + VK_UUID_SIZE || hdr[1] != VK_PIPELINE_CACHE_HEADER_VERSION_ONE ||
+	   hdr[2] != vkGlobals.props.vendorID || hdr[3] != vkGlobals.props.deviceID ||
+	   memcmp(data->data() + 16, vkGlobals.props.pipelineCacheUUID, VK_UUID_SIZE) != 0)
+		data->clear();
+}
+
+static void
+loadPipeRecords(void)
+{
+	pipeRecordsLoaded = true;
+	std::vector<uint8> d;
+	if(!readFile(cacheFile("pipelines.keys"), &d) || d.size() < 12)
+		return;
+	uint32 hdr[3];
+	memcpy(hdr, d.data(), 12);
+	if(hdr[0] != PIPEREC_MAGIC || hdr[1] != PIPEREC_VERSION || hdr[2] > MAX_PIPERECS ||
+	   d.size() != 12 + hdr[2]*sizeof(PipeRecord))
+		return;
+	pipeRecords.resize(hdr[2]);
+	memcpy(pipeRecords.data(), d.data()+12, hdr[2]*sizeof(PipeRecord));
+}
+
+static PipeRecord
+makeRecord(const PipeKey &k)
+{
+	PipeRecord r;
+	memset(&r, 0, sizeof(r));
+	VkShaderData *sd = vkGetShaderData(k.shader);
+	r.shaderHash = sd->generic ? sd->hash : 0;
+	r.builtinId = sd->generic ? 0 : sd->id;
+	VertexLayout &vl = vertexLayouts[k.layout];
+	r.numAttribs = vl.numAttribs;
+	memcpy(r.attribs, vl.attribs, sizeof(r.attribs));
+	PipeKey kk = k;
+	kk.shader = 0;
+	kk.layout = 0;
+	r.keyBits = keyToInt(kk);
+	return r;
+}
+
+static void
+recordPipeline(const PipeKey &k)
+{
+	if(!pipeRecordsLoaded)
+		loadPipeRecords();
+	if(pipeRecords.size() >= MAX_PIPERECS)
+		return;
+	PipeRecord r = makeRecord(k);
+	for(PipeRecord &o : pipeRecords)
+		if(memcmp(&o, &r, sizeof(r)) == 0)
+			return;
+	pipeRecords.push_back(r);
+	newPipelines++;
+}
+
+// create the recorded pipelines of a shader, or of all built-in shaders
+void
+vkPrewarmPipelines(VkShaderData *sd)
+{
+	if(!pipeRecordsLoaded)
+		loadPipeRecords();
+	int32 n = 0;
+	for(PipeRecord &r : pipeRecords){
+		int32 id;
+		if(sd == nil){
+			if(r.shaderHash != 0 || r.builtinId >= SH_NUM)
+				continue;
+			id = r.builtinId;
+		}else{
+			if(r.shaderHash != sd->hash)
+				continue;
+			id = sd->id;
+		}
+		if(r.numAttribs > 16)
+			continue;
+		PipeKey k;
+		memset(&k, 0, sizeof(k));
+		memcpy(&k, &r.keyBits, sizeof(k) < 8 ? sizeof(k) : 8);
+		k.shader = id;
+		k.layout = vkRegisterVertexLayout(r.attribs, r.numAttribs);
+		uint64 key = keyToInt(k);
+		if(pipelines.count(key))
+			continue;
+		pipelines[key] = createPipeline(k);
+		n++;
+	}
+	if(n && getenv("RW_VK_VERBOSE"))
+		fprintf(stderr, "librw vulkan: prewarmed %d pipelines\n", n);
+}
+
+void
+vkSavePipelineState(void)
+{
+	framesSinceSave = 0;
+	if(newPipelines == 0)
+		return;
+	newPipelines = 0;
+	size_t sz = 0;
+	if(vkGetPipelineCacheData(vkGlobals.device, vkGlobals.pipeCache, &sz, nil) == VK_SUCCESS && sz){
+		std::vector<uint8> d(sz);
+		if(vkGetPipelineCacheData(vkGlobals.device, vkGlobals.pipeCache, &sz, d.data()) == VK_SUCCESS)
+			writeFile(cacheFile("pipelines.bin"), d.data(), sz);
+	}
+	std::vector<uint8> d(12 + pipeRecords.size()*sizeof(PipeRecord));
+	uint32 hdr[3] = { PIPEREC_MAGIC, PIPEREC_VERSION, (uint32)pipeRecords.size() };
+	memcpy(d.data(), hdr, 12);
+	memcpy(d.data()+12, pipeRecords.data(), pipeRecords.size()*sizeof(PipeRecord));
+	writeFile(cacheFile("pipelines.keys"), d.data(), d.size());
+}
+
+// games are often killed rather than closed, so save some time after new pipelines appeared
+void
+vkPipelineStateTick(void)
+{
+	if(newPipelines == 0)
+		return;
+	if(++framesSinceSave >= 600)
+		vkSavePipelineState();
+}
+
 void
 vkDestroyPipelinesOfShader(int32 id)
 {
@@ -1340,6 +1536,7 @@ vkDraw(VkPrimitiveTopology topo, int32 layout, uint32 count, uint32 first, bool 
 	if(it == pipelines.end()){
 		p = createPipeline(k);
 		pipelines[key] = p;
+		recordPipeline(k);
 	}else
 		p = it->second;
 	if(p != boundPipeline){
