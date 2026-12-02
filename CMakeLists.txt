@@ -59,6 +59,10 @@ if(NOT COMMAND librw_platform_target)
     endfunction()
 endif()
 
+option(LIBRW_FORCE_GLES "GL3 with SDL: only try OpenGL ES contexts" OFF)
+if(LIBRW_FORCE_GLES)
+	add_compile_definitions(LIBRW_FORCE_GLES)
+endif()
 option(LIBRW_GL3_VULKAN "Implement the GL3 platform with Vulkan instead of OpenGL (SDL2 only)" OFF)
 
 include(CMakeDependentOption)
