@@ -1294,6 +1294,7 @@ showRaster(Raster *raster, uint32 flags)
 	debugDump();
 	submitFrame(true);
 	vkPipelineStateTick();
+	vkAstcTick();
 }
 
 // Swapchain image as transfer source, outside of a render pass. Returns false if there's nothing.
@@ -1793,6 +1794,7 @@ initVulkan(void)
 	openIm2D();
 	openIm3D();
 	vkPrewarmPipelines(nil);
+	vkAstcInit();
 	return 1;
 }
 
@@ -1803,6 +1805,7 @@ termVulkan(void)
 		submitFrame(false);
 	VKCHECK(vkDeviceWaitIdle(vkGlobals.device));
 	vkSavePipelineState();
+	vkAstcShutdown();
 	for(int i = 0; i < VK_NUM_FRAMES; i++)
 		freeGarbage(&frames[i]);
 	closeIm3D();

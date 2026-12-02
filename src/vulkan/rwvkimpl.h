@@ -96,6 +96,7 @@ struct VkRasterData
 	VkFormat format;
 	int32 width, height, numLevels;
 	bool isDepth;		// ZBUFFER raster used as a depth target
+	bool opaque;		// alpha reads as 1
 	bool renderable;	// can be a color target (camera textures)
 	// render target state
 	VkImageView rtView;	// identity swizzle view for the framebuffer
@@ -205,6 +206,19 @@ bool vkRenderingToTarget(void);
 VkRasterData *vkCreateDepthRaster(int32 width, int32 height);
 void vkForgetTarget(VkRasterData *vr);
 void vkReadFramebuffer(uint8 *rgb, int32 width, int32 height);
+// vkraster.cpp: swap the image of a texture for one in another format, upload a level as is
+void vkReplaceImage(VkRasterData *vr, VkFormat format);
+void vkUploadLevelData(VkRasterData *vr, int32 level, const uint8 *data, uint32 size);
+// vkastc.cpp: textures are transcoded to ASTC in the background and cached on disk
+void vkAstcInit(void);
+void vkAstcShutdown(void);
+void vkAstcTick(void);
+bool vkAstcActive(void);
+bool vkIsAstcFormat(VkFormat f);
+void vkAstcLevelWritten(VkRasterData *vr, int32 level, const uint8 *rgba, int32 w, int32 h, bool autogenMips);
+void vkAstcForget(VkRasterData *vr);
+bool vkAstcRevert(VkRasterData *vr);	// back to RGBA8 with the same contents
+bool vkAstcReadLevel(VkRasterData *vr, int32 level, uint8 *rgba);
 int32 vkGetFramebufferWidth(void);
 int32 vkGetFramebufferHeight(void);
 

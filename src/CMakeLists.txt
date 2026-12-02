@@ -166,7 +166,14 @@ if(LIBRW_PLATFORM_GL3 AND LIBRW_GL3_VULKAN)
         vulkan/vkimmed.cpp
         vulkan/vkvma.cpp
         vulkan/vkshader.cpp
+        vulkan/vkastc.cpp
     )
+    # ARM's ASTC encoder, always optimized: it runs while the game does
+    file(GLOB ASTCENC_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/ext/astcenc/*.cpp")
+    add_library(rwastcenc STATIC ${ASTCENC_SOURCES})
+    target_compile_options(rwastcenc PRIVATE -O2)
+    set_target_properties(rwastcenc PROPERTIES POSITION_INDEPENDENT_CODE ON CXX_STANDARD 14)
+    target_link_libraries(librw PRIVATE rwastcenc)
     target_include_directories(librw PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/ext/include")
     target_compile_definitions(librw PUBLIC RW_VULKAN)
     find_package(SDL2 REQUIRED)

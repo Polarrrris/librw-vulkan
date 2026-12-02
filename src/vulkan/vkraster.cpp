@@ -125,6 +125,8 @@ vkDestroySamplers(void)
  * Images
  */
 
+static void makeImage(VkRasterData *vr);
+
 static VkRasterData*
 createImage(int32 width, int32 height, int32 numLevels, bool opaque = false,
 	VkFormat format = VK_FORMAT_R8G8B8A8_UNORM, bool renderable = false)
@@ -136,6 +138,17 @@ createImage(int32 width, int32 height, int32 numLevels, bool opaque = false,
 	vr->numLevels = numLevels;
 	vr->format = format;
 	vr->renderable = renderable;
+	vr->opaque = opaque;
+	makeImage(vr);
+	return vr;
+}
+
+// (re)creates image and view of vr from its description
+static void
+makeImage(VkRasterData *vr)
+{
+	int32 width = vr->width, height = vr->height, numLevels = vr->numLevels;
+	VkFormat format = vr->format;
 	vr->layout = VK_IMAGE_LAYOUT_UNDEFINED;
 
 	VkImageCreateInfo ici = {};
@@ -148,7 +161,7 @@ createImage(int32 width, int32 height, int32 numLevels, bool opaque = false,
 	ici.samples = VK_SAMPLE_COUNT_1_BIT;
 	ici.tiling = VK_IMAGE_TILING_OPTIMAL;
 	ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-	if(renderable)
+	if(vr->renderable)
 		ici.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
 	VmaAllocationCreateInfo aci = {};
 	aci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
@@ -159,23 +172,41 @@ createImage(int32 width, int32 height, int32 numLevels, bool opaque = false,
 	vci.image = vr->image;
 	vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
 	vci.format = format;
-	if(opaque)	// like GL_RGB textures: alpha reads as 1
+	if(vr->opaque)	// like GL_RGB textures: alpha reads as 1
 		vci.components.a = VK_COMPONENT_SWIZZLE_ONE;
 	vci.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, (uint32)numLevels, 0, 1 };
 	VKCHECK(vkCreateImageView(vkGlobals.device, &vci, nil, &vr->view));
 
 	// make sure it's in a sampleable layout even if nothing gets uploaded
 	vkTransitionForUpload(vkGetUploadCmd(), vr);
-	return vr;
+}
+
+static void
+freeSets(VkRasterData *vr)
+{
+	for(int i = 0; i < vr->numSets; i++)
+		vkDeferFreeSet(vr->sets[i]);
+	vr->numSets = 0;
+	vr->nextSet = 0;
+}
+
+void
+vkReplaceImage(VkRasterData *vr, VkFormat format)
+{
+	vkRemovePending(vr);
+	freeSets(vr);
+	vkDeferDestroyImage(vr->image, vr->view, vr->alloc);
+	vr->format = format;
+	makeImage(vr);
 }
 
 static void
 destroyImage(VkRasterData *vr)
 {
 	vkForgetTarget(vr);
+	vkAstcForget(vr);
 	vkRemovePending(vr);
-	for(int i = 0; i < vr->numSets; i++)
-		vkDeferFreeSet(vr->sets[i]);
+	freeSets(vr);
 	vkDeferDestroyImage(vr->image, vr->view, vr->alloc);
 	rwFree(vr);
 }
@@ -321,6 +352,13 @@ uploadLevel(VkRasterData *vr, int32 level, int32 w, int32 h, uint8 *pixels, uint
 	c.imageExtent = { (uint32)w, (uint32)h, 1 };
 	vkCmdCopyBufferToImage(cmd, buf, vr->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
 	vkDeferDestroyBuffer(buf, alloc);
+}
+
+void
+vkUploadLevelData(VkRasterData *vr, int32 level, const uint8 *data, uint32 size)
+{
+	int32 w = vr->width, h = vr->height;
+	uploadLevel(vr, level, w, h, (uint8*)data, size);
 }
 
 static void
@@ -612,7 +650,10 @@ rasterLock(Raster *raster, int32 level, int32 lockMode)
 		raster->pixels = px;
 
 		if(lockMode & Raster::LOCKREAD || !(lockMode & Raster::LOCKNOFETCH)){
-			if(natras->vk)
+			if(natras->vk && vkIsAstcFormat(natras->vk->format)){
+				if(!vkAstcReadLevel(natras->vk, level, px))
+					memset(px, 0, allocSz);
+			}else if(natras->vk)
 				readbackLevel(natras->vk, level, raster->width, raster->height, px,
 					natras->isCompressed ? allocSz : 0);
 			else
@@ -657,10 +698,17 @@ rasterUnlock(Raster *raster, int32 level)
 	case Raster::TEXTURE:
 	case Raster::CAMERATEXTURE:
 		if(raster->privateFlags & Raster::LOCKWRITE && natras->vk){
-			uploadLevel(natras->vk, level, raster->width, raster->height, raster->pixels,
+			VkRasterData *vr = natras->vk;
+			// written again after it was transcoded
+			if(vkIsAstcFormat(vr->format))
+				vkAstcRevert(vr);
+			uploadLevel(vr, level, raster->width, raster->height, raster->pixels,
 				natras->isCompressed ? getLevelSize(raster, level) : 0);
 			if(level == 0 && natras->autogenMipmap && !natras->isCompressed)
-				generateMipmaps(natras->vk);
+				generateMipmaps(vr);
+			if(raster->type == Raster::TEXTURE && !natras->isCompressed && vkAstcActive())
+				vkAstcLevelWritten(vr, level, raster->pixels, raster->width, raster->height,
+					natras->autogenMipmap);
 		}
 		break;
 
