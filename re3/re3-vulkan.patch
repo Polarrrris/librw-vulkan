@@ -139,3 +139,16 @@ index cc86808f..e44823ca 100644
  // different than im2d
  #define NUMINDICES 1024
  #define NUMVERTICES 1024
+diff --git a/src/skel/sdl2/sdl2.cpp b/src/skel/sdl2/sdl2.cpp
+index bf969bd5..cde63301 100644
+--- a/src/skel/sdl2/sdl2.cpp
++++ b/src/skel/sdl2/sdl2.cpp
+@@ -1294,7 +1294,7 @@ main(int argc, char *argv[])
+ 	{
+ 		RsEventHandler(rsTERMINATE, nil);
+ 
+-		return 0;
++		return 1;
+ 	}
+ 
+ 	psPostRWinit();
