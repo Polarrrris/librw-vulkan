@@ -1349,7 +1349,8 @@ rasterRenderFast(Raster *raster, int32 x, int32 y)
 {
 	Raster *src = raster;
 	Raster *dst = Raster::getCurrentContext();
-	if(!canCopyFb || dst == nil || src->parent->type != Raster::CAMERA)
+	static bool noCopy = getenv("RW_VK_NOCOPY") != nil;	// debugging: measure what copies cost
+	if(noCopy || !canCopyFb || dst == nil || src->parent->type != Raster::CAMERA)
 		return 0;
 	switch(dst->type){
 	case Raster::NORMAL:
