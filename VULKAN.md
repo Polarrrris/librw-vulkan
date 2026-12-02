@@ -72,6 +72,7 @@ written more than once are left as RGBA8.
 | `RW_VK_DUMP=n,m,...` | writes the framebuffer of frames n, m, ... to `vkdump-n.ppm` |
 | `RW_VK_VALIDATE=1` | enables the validation layer |
 | `RW_VK_VERBOSE=1` | prints what the caches did |
+| `RW_VK_NOCOPY=1` | skips framebuffer copies (`RenderFast`), to measure what they cost |
 | `RW_VK_ASTC=0` | no ASTC transcoding |
 | `RW_VK_ASTC_ENCODE=1` | fills the ASTC cache even without ASTC support (to prepare one on a PC) |
 | `RW_VK_ASTC_TEST=1` | without ASTC support: uses decoded ASTC in RGBA8 images, to check the results |
