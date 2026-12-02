@@ -42,6 +42,8 @@ system, SDL's kmsdrm video driver makes it with `VK_KHR_display`.
 | Framebuffer access | `RenderFast` framebuffer copies; camera raster lock (framebuffer readback) |
 | Texture formats | DXT1/3/5 as BC formats when the GPU supports them; everything else RGBA8 |
 | Quality settings | anisotropic filtering, MSAA (`DEVICESETMULTISAMPLINGLEVELS`) |
+| Pipelines | the driver's pipeline cache is kept on disk, and pipelines used before are created at startup |
+| ASTC | textures are transcoded to ASTC 4x4 in the background and cached on disk (see below) |
 | GL3 shader API | see below |
 
 The GL3 shader API works as follows:
@@ -51,6 +53,17 @@ The GL3 shader API works as follows:
 - The default uniform block of those shaders is packed from the registry for every draw.
 - `glUniform*fv` calls are redirected to the registry by macros.
 
+### ASTC
+
+On GPUs with ASTC (e.g. Mali), textures are first uploaded as RGBA8. Once all of a
+texture's mip levels are written, a low priority thread encodes it to ASTC 4x4 with ARM's
+astc-encoder (`src/vulkan/ext/astcenc`, Apache 2.0), and the image is swapped for the
+ASTC one. That cuts texture memory and bandwidth by 4x.
+
+Results go to `astc4x4.pack` in the cache directory, keyed by a hash of the texture data.
+The next time a texture is loaded, its ASTC version is used right away. Textures that are
+written more than once are left as RGBA8.
+
 ### Environment variables
 
 | Variable | Effect |
@@ -58,6 +71,10 @@ The GL3 shader API works as follows:
 | `RW_VK_CACHE_DIR` | where compiled SPIR-V is cached (default: `./vkcache`) |
 | `RW_VK_DUMP=n,m,...` | writes the framebuffer of frames n, m, ... to `vkdump-n.ppm` |
 | `RW_VK_VALIDATE=1` | enables the validation layer |
+| `RW_VK_VERBOSE=1` | prints what the caches did |
+| `RW_VK_ASTC=0` | no ASTC transcoding |
+| `RW_VK_ASTC_ENCODE=1` | fills the ASTC cache even without ASTC support (to prepare one on a PC) |
+| `RW_VK_ASTC_TEST=1` | without ASTC support: uses decoded ASTC in RGBA8 images, to check the results |
 
 ## re3
 
