@@ -1,0 +1,141 @@
+diff --git a/src/core/config.h b/src/core/config.h
+index b46a745d..067433fe 100644
+--- a/src/core/config.h
++++ b/src/core/config.h
+@@ -308,7 +308,7 @@ enum Config {
+ #define DISABLE_VSYNC_ON_TEXTURE_CONVERSION // make texture conversion work faster by disabling vsync
+ //#define ANISOTROPIC_FILTERING	// set all textures to max anisotropic filtering
+ //#define USE_TEXTURE_POOL
+-#ifdef LIBRW
++#if defined LIBRW
+ #define EXTENDED_COLOURFILTER		// more options for colour filter (replaces mblur)
+ #define EXTENDED_PIPELINES		// custom render pipelines (includes Neo)
+ #define SCREEN_DROPLETS			// neo water droplets
+diff --git a/src/extras/custompipes.cpp b/src/extras/custompipes.cpp
+index 092b3e23..c34365aa 100644
+--- a/src/extras/custompipes.cpp
++++ b/src/extras/custompipes.cpp
+@@ -502,7 +502,7 @@ CustomPipeShutdown(void)
+ void
+ CustomPipeRegister(void)
+ {
+-#ifdef RW_OPENGL
++#if defined(RW_OPENGL) || defined(RW_VULKAN)
+ 	CustomPipeRegisterGL();
+ #endif
+ 
+diff --git a/src/extras/custompipes_gl.cpp b/src/extras/custompipes_gl.cpp
+index 2b28cb52..df38e497 100644
+--- a/src/extras/custompipes_gl.cpp
++++ b/src/extras/custompipes_gl.cpp
+@@ -1,6 +1,6 @@
+ #include "common.h"
+ 
+-#ifdef RW_OPENGL
++#if defined(RW_OPENGL) || defined(RW_VULKAN)
+ #include "main.h"
+ #include "RwHelper.h"
+ #include "Lights.h"
+diff --git a/src/extras/postfx.cpp b/src/extras/postfx.cpp
+index 425a22d4..0f9019a2 100644
+--- a/src/extras/postfx.cpp
++++ b/src/extras/postfx.cpp
+@@ -27,7 +27,7 @@ static RwImVertexIndex Index[6] = { 0, 1, 2, 0, 2, 3 };
+ void *colourfilterIII_PS;
+ void *contrast_PS;
+ #endif
+-#ifdef RW_OPENGL
++#if defined(RW_OPENGL) || defined(RW_VULKAN)
+ int32 u_blurcolor;
+ int32 u_contrastAdd;
+ int32 u_contrastMult;
+@@ -38,7 +38,7 @@ rw::gl3::Shader *contrast;
+ void
+ CPostFX::InitOnce(void)
+ {
+-#ifdef RW_OPENGL
++#if defined(RW_OPENGL) || defined(RW_VULKAN)
+ 	u_blurcolor = rw::gl3::registerUniform("u_blurcolor");
+ 	u_contrastAdd = rw::gl3::registerUniform("u_contrastAdd");
+ 	u_contrastMult = rw::gl3::registerUniform("u_contrastMult");
+@@ -150,7 +150,7 @@ CPostFX::Open(RwCamera *cam)
+ #include "shaders/obj/contrastPS.inc"
+ 	contrast_PS = rw::d3d::createPixelShader(contrastPS_cso);
+ #endif
+-#ifdef RW_OPENGL
++#if defined(RW_OPENGL) || defined(RW_VULKAN)
+ 	using namespace rw::gl3;
+ 	{
+ #include "shaders/obj/im2d_vert.inc"
+@@ -194,7 +194,7 @@ CPostFX::Close(void)
+ 		contrast_PS = nil;
+ 	}
+ #endif
+-#ifdef RW_OPENGL
++#if defined(RW_OPENGL) || defined(RW_VULKAN)
+ 	if(colourFilterIII){
+ 		colourFilterIII->destroy();
+ 		colourFilterIII = nil;
+@@ -282,7 +282,7 @@ CPostFX::RenderOverlayShader(RwCamera *cam, int32 r, int32 g, int32 b, int32 a)
+ 
+ 		rw::d3d::im2dOverridePS = contrast_PS;
+ #endif
+-#ifdef RW_OPENGL
++#if defined(RW_OPENGL) || defined(RW_VULKAN)
+ 		rw::gl3::im2dOverrideShader = contrast;
+ 		contrast->use();
+ 		glUniform3fv(contrast->uniformLocations[u_contrastMult], 1, mult);
+@@ -299,7 +299,7 @@ CPostFX::RenderOverlayShader(RwCamera *cam, int32 r, int32 g, int32 b, int32 a)
+ 		rw::d3d::d3ddevice->SetPixelShaderConstantF(10, blurcolors, 1);
+ 		rw::d3d::im2dOverridePS = colourfilterIII_PS;
+ #endif
+-#ifdef RW_OPENGL
++#if defined(RW_OPENGL) || defined(RW_VULKAN)
+ 		rw::gl3::im2dOverrideShader = colourFilterIII;
+ 		colourFilterIII->use();
+ 		glUniform4fv(colourFilterIII->uniformLocations[u_blurcolor], 1, blurcolors);
+@@ -309,7 +309,7 @@ CPostFX::RenderOverlayShader(RwCamera *cam, int32 r, int32 g, int32 b, int32 a)
+ #ifdef RW_D3D9
+ 	rw::d3d::im2dOverridePS = nil;
+ #endif
+-#ifdef RW_OPENGL
++#if defined(RW_OPENGL) || defined(RW_VULKAN)
+ 	rw::gl3::im2dOverrideShader = nil;
+ #endif
+ }
+diff --git a/src/extras/screendroplets.cpp b/src/extras/screendroplets.cpp
+index cc86808f..e44823ca 100644
+--- a/src/extras/screendroplets.cpp
++++ b/src/extras/screendroplets.cpp
+@@ -705,7 +705,30 @@ RenderIndexedPrimitive_UV2(RwPrimitiveType primType, Im2DVertexUV2 *vertices, Rw
+ }
+ #endif
+ 
+-#ifdef RW_GL3
++#if defined RW_GL3 && defined RW_VULKAN
++// librw's Vulkan backend streams the vertices itself
++static rw::gl3::AttribDesc im2d_UV2_attribDesc[4] = {
++	{ rw::gl3::ATTRIB_POS,        rw::gl3::ATTRIBTYPE_FLOAT, false, 4,
++		sizeof(Im2DVertexUV2), 0 },
++	{ rw::gl3::ATTRIB_COLOR,      rw::gl3::ATTRIBTYPE_UBYTE, true,  4,
++		sizeof(Im2DVertexUV2), offsetof(Im2DVertexUV2, r) },
++	{ rw::gl3::ATTRIB_TEXCOORDS0, rw::gl3::ATTRIBTYPE_FLOAT, false, 2,
++		sizeof(Im2DVertexUV2), offsetof(Im2DVertexUV2, u) },
++	{ rw::gl3::ATTRIB_TEXCOORDS1, rw::gl3::ATTRIBTYPE_FLOAT, false, 2,
++		sizeof(Im2DVertexUV2), offsetof(Im2DVertexUV2, u2) }
++};
++
++void openim2d_uv2(void) {}
++void closeim2d_uv2(void) {}
++
++void
++RenderIndexedPrimitive_UV2(RwPrimitiveType primType, Im2DVertexUV2 *vertices, RwInt32 numVertices, RwImVertexIndex *indices, RwInt32 numIndices)
++{
++	assert(rw::gl3::im2dOverrideShader);
++	rw::gl3::im2DRenderIndexedPrimitiveCustom((rw::PrimitiveType)primType, im2d_UV2_attribDesc, 4,
++		vertices, numVertices, indices, numIndices);
++}
++#elif defined RW_GL3
+ // different than im2d
+ #define NUMINDICES 1024
+ #define NUMVERTICES 1024
