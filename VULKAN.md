@@ -29,8 +29,8 @@ are precompiled into `src/vulkan/vkshaders.inc` (`src/vulkan/shaders/build.sh`).
 
 ## Presentation
 
-The backend presents through an SDL2 window surface. Where SDL has no window system,
-it falls back to `VK_KHR_display` (KMS/DRM consoles).
+The surface comes from `SDL_Vulkan_CreateSurface`. On KMS/DRM consoles without a window
+system, SDL's kmsdrm video driver makes it with `VK_KHR_display`.
 
 ## What's implemented
 
