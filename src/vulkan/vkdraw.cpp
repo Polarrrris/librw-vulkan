@@ -1024,8 +1024,10 @@ createPipeline(const PipeKey &k)
 			continue;
 		attr[numAttr].location = loc;
 		attr[numAttr].binding = 1;
-		// indices are the only integer input; zero them
-		attr[numAttr].format = loc == ATTRIB_INDICES ? VK_FORMAT_R32G32B32A32_UINT : VK_FORMAT_R32G32B32A32_SFLOAT;
+		// indices are the only integer input of the built-in shaders; zero them.
+		// The runtime compiled (GL style) shaders declare them as vec4: 16 zero bytes, read as float
+		bool intIn = loc == ATTRIB_INDICES && !sh->generic;
+		attr[numAttr].format = intIn ? VK_FORMAT_R32G32B32A32_UINT : VK_FORMAT_R32G32B32A32_SFLOAT;
 		attr[numAttr].offset = loc == ATTRIB_INDICES ? 16 : 0;
 		numAttr++;
 		needDummy = true;
@@ -1377,12 +1379,16 @@ vkResetDrawState(void)
 	VkBuffer dummy = vkGlobals.dummyVbuf;
 	VkDeviceSize zero = 0;
 	vkCmdBindVertexBuffers(cmd, 1, 1, &dummy, &zero);
-	vkCmdSetViewport(cmd, 0, 1, &curViewport);
+	if(curViewport.width > 0.0f)	// not set yet: width 0 is invalid
+		vkCmdSetViewport(cmd, 0, 1, &curViewport);
 }
 
 void
 vkSetViewportRect(int x, int y, int w, int h)
 {
+	// an empty viewport is invalid in Vulkan
+	if(w < 1) w = 1;
+	if(h < 1) h = 1;
 	// negative height flips y to match GL
 	curViewport.x = x;
 	curViewport.y = y + h;

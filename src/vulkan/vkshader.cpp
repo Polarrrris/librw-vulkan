@@ -360,7 +360,10 @@ compile(const std::string &vsrc, const std::string &fsrc, CompiledShader *out)
 		fprintf(stderr, "librw vulkan: shader link:\n%s\n", prog.getInfoLog());
 		return false;
 	}
-	prog.buildReflection(EShReflectionDefault | EShReflectionSeparateBuffers | EShReflectionAllBlockVariables);
+	// all inputs, also unused ones: the SPIR-V still declares them, and a location without an
+	// attribute reads an undefined descriptor (Mali: DATA_INVALID_FAULT, device lost)
+	prog.buildReflection(EShReflectionDefault | EShReflectionSeparateBuffers | EShReflectionAllBlockVariables |
+		EShReflectionAllIOVariables);
 
 	int globals = -1;
 	out->blockSize = 0;
@@ -431,7 +434,7 @@ compile(const std::string &vsrc, const std::string &fsrc, CompiledShader *out)
  * SPIR-V cache on disk
  */
 
-enum { CACHE_MAGIC = 0x53564b52, CACHE_VERSION = 1 };	// "RKVS"
+enum { CACHE_MAGIC = 0x53564b52, CACHE_VERSION = 2 };	// "RKVS"
 
 static uint64
 hashSource(const std::string &vs, const std::string &fs)
