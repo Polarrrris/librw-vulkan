@@ -138,6 +138,7 @@ setVertexAlpha(bool32 enable)
 // texture stages: we only remember raster and sampler state, descriptor
 // sets are looked up at draw time
 static VkDescriptorSet boundTexSet[2];
+static int lastNumTexStages;
 static bool texDirty[2] = { true, true };
 
 static void
@@ -1371,6 +1372,7 @@ vkResetDrawState(void)
 	boundUboSet = VK_NULL_HANDLE;
 	boundTexSet[0] = boundTexSet[1] = VK_NULL_HANDLE;
 	texDirty[0] = texDirty[1] = true;
+	lastNumTexStages = 0;
 	boundVbuf = boundIbuf = VK_NULL_HANDLE;
 	boundStencilRef = boundStencilMask = boundStencilWriteMask = ~0u;
 	for(int i = 0; i < UB_NUM; i++) uniformDirty[i] = true;
@@ -1572,6 +1574,14 @@ vkDraw(VkPrimitiveTopology topo, int32 layout, uint32 count, uint32 first, bool 
 	}
 
 	flushUniforms(cmd, sh);
+	// The Mali blob builds a draw's texture table only up to the pipeline's
+	// texture count and reuses it while no set is rebound: going from a one-texture
+	// pipeline to a two-texture one without a rebind leaves texture 1 empty
+	// (DATA_INVALID_FAULT). Rebind whenever the count changes.
+	if(sh->numTexStages != lastNumTexStages){
+		boundTexSet[0] = boundTexSet[1] = VK_NULL_HANDLE;
+		lastNumTexStages = sh->numTexStages;
+	}
 	flushTextures(cmd, sh->numTexStages);
 
 	if(indexed)
