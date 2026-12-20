@@ -3,6 +3,7 @@
 #include <math.h>
 
 #include "src/rwbase.h"
+#include "src/rwfixedstep.h"
 #include "src/rwerror.h"
 #include "src/rwplg.h"
 #include "src/rwrender.h"

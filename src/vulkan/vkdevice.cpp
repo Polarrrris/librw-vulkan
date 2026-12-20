@@ -159,6 +159,7 @@ static std::vector<VkRasterData*> pendingImages;
 static VkSwapchainKHR swapchain;
 static VkFormat swapFormat;
 static VkExtent2D swapExtent;
+static int lastDrawableW, lastDrawableH;
 static uint32 numSwapImages;
 static VkImage swapImages[VK_MAX_SWAPIMAGES];
 static VkImageView swapViews[VK_MAX_SWAPIMAGES];
@@ -658,12 +659,14 @@ createSwapchain(void)
 {
 	VkSurfaceCapabilitiesKHR caps;
 	VKCHECK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(vkGlobals.physDevice, vkGlobals.surface, &caps));
+	int w = 0, h = 0;
+	SDL_Vulkan_GetDrawableSize(win.window, &w, &h);
+	if(w <= 0 || h <= 0)
+		return false;
 	VkExtent2D ext = caps.currentExtent;
 	if(ext.width == 0xFFFFFFFF){
-		int w, h;
-		SDL_Vulkan_GetDrawableSize(win.window, &w, &h);
-		ext.width = w;
-		ext.height = h;
+		ext.width = std::min(caps.maxImageExtent.width, std::max(caps.minImageExtent.width, uint32(w)));
+		ext.height = std::min(caps.maxImageExtent.height, std::max(caps.minImageExtent.height, uint32(h)));
 	}
 	if(ext.width == 0 || ext.height == 0)
 		return false;	// minimized
@@ -674,6 +677,11 @@ createSwapchain(void)
 	if(numImages > VK_MAX_SWAPIMAGES) numImages = VK_MAX_SWAPIMAGES;
 
 	VkSwapchainKHR old = swapchain;
+	// Keep the old resources intact until the surface has a usable extent.
+	if(old){
+		VKCHECK(vkDeviceWaitIdle(vkGlobals.device));
+		destroySwapchainResources();
+	}
 	VkSwapchainCreateInfoKHR sci = {};
 	sci.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
 	sci.surface = vkGlobals.surface;
@@ -708,6 +716,11 @@ createSwapchain(void)
 		vkDestroySwapchainKHR(vkGlobals.device, old, nil);
 	haveVsync = wantVsync;
 	swapExtent = ext;
+	lastDrawableW = w;
+	lastDrawableH = h;
+	haveSwapRect = false;
+	if(getenv("RW_VK_TRACE_SIZE"))
+		fprintf(stderr, "Vulkan drawable %dx%d, swapchain %ux%u\n", w, h, ext.width, ext.height);
 
 	numSwapImages = 0;
 	vkGetSwapchainImagesKHR(vkGlobals.device, swapchain, &numSwapImages, nil);
@@ -778,8 +791,7 @@ createSwapchain(void)
 static bool
 recreateSwapchain(void)
 {
-	VKCHECK(vkDeviceWaitIdle(vkGlobals.device));
-	destroySwapchainResources();
+	swapchainBroken = true;
 	return createSwapchain();
 }
 
@@ -891,7 +903,12 @@ static bool
 acquireImage(void)
 {
 	Frame *f = &frames[curFrame];
-	if(swapchainBroken || haveVsync != wantVsync)
+	// Wayland can keep presenting an old-sized buffer without OUT_OF_DATE.
+	int w = 0, h = 0;
+	SDL_Vulkan_GetDrawableSize(win.window, &w, &h);
+	if(w <= 0 || h <= 0)
+		return false;
+	if(swapchainBroken || haveVsync != wantVsync || w != lastDrawableW || h != lastDrawableH)
 		if(!recreateSwapchain())
 			return false;
 	VkResult r;

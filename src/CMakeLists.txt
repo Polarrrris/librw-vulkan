@@ -24,6 +24,7 @@ add_library(librw
     raster.cpp
     render.cpp
     rwanim.h
+    rwfixedstep.h
     rwengine.h
     rwerror.h
     rwobjects.h
@@ -265,6 +266,7 @@ if(LIBRW_INSTALL)
         FILES
             base.err
             rwbase.h
+            rwfixedstep.h
             rwcharset.h
             rwerror.h
             rwplg.h
