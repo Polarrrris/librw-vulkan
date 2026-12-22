@@ -1382,6 +1382,7 @@ static bool uboOffsetsDirty;
 static VkBuffer boundVbuf, boundIbuf;
 static VkDeviceSize boundVoff, boundIoff;
 static uint32 boundStencilRef, boundStencilMask, boundStencilWriteMask;
+bool vkGsMode(void);
 static VkViewport curViewport;
 
 // called when the render pass begins: nothing is bound in a new command buffer
@@ -1418,6 +1419,12 @@ vkSetViewportRect(int x, int y, int w, int h)
 	curViewport.height = -h;
 	curViewport.minDepth = 0.0f;
 	curViewport.maxDepth = 1.0f;
+	if(vkGsMode()){
+		// The GS samples at a pixel's corner, Vulkan at its centre
+		static float t = getenv("RW_VK_PS2_OFS") ? atof(getenv("RW_VK_PS2_OFS")) : 0.5f;
+		curViewport.x += t;
+		curViewport.y += t;
+	}
 	VkCommandBuffer cmd = vkGetDrawCmd();
 	vkCmdSetViewport(cmd, 0, 1, &curViewport);
 	VkRect2D sc;
