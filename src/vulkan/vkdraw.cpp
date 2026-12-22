@@ -83,6 +83,8 @@ static bool alphaStateDirty = true;
 // PS2 mode, see vkDraw
 enum GsTest { GSTEST_ALWAYS, GSTEST_PASS, GSTEST_FAIL };
 static int32 gsTest;
+static bool gsColorOnly, gsDepthOnly;
+bool vkFlatDraw;	// set by Im2D: all vertices have the same depth
 static bool fogStateDirty = true;
 
 void
@@ -1020,6 +1022,7 @@ struct PipeKey
 	uint32 sfail : 4;
 	uint32 szfail : 4;
 	uint32 spass : 4;
+	uint32 noColor : 1;	// only writes depth
 };
 
 static uint64
@@ -1134,7 +1137,7 @@ createPipeline(const PipeKey &k)
 	cba.srcAlphaBlendFactor = blendMap[k.src];
 	cba.dstAlphaBlendFactor = blendMap[k.dst];
 	cba.alphaBlendOp = VK_BLEND_OP_ADD;
-	cba.colorWriteMask = 0xF;
+	cba.colorWriteMask = k.noColor ? 0 : 0xF;
 	VkPipelineColorBlendStateCreateInfo cb = {};
 	cb.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
 	cb.attachmentCount = 1;
@@ -1582,7 +1585,8 @@ drawPass(VkPrimitiveTopology topo, int32 layout, uint32 count, uint32 first, boo
 		k.dst = rwStateCache.destblend;
 	}
 	k.ztest = rwStateCache.ztest ? 1 : 0;
-	k.zwrite = rwStateCache.zwrite && gsTest != GSTEST_FAIL ? 1 : 0;
+	k.zwrite = rwStateCache.zwrite && gsTest != GSTEST_FAIL && !gsColorOnly ? 1 : 0;
+	k.noColor = gsDepthOnly;
 	k.cull = rwStateCache.cullmode == CULLBACK ? 1 :
 		rwStateCache.cullmode == CULLFRONT ? 2 : 0;
 	if(vkGsMode() || ps2::haveNativeGeometry)	// the GS can't cull, and PS2 models have faces of both windings
@@ -1658,6 +1662,19 @@ vkDraw(VkPrimitiveTopology topo, int32 layout, uint32 count, uint32 first, bool 
 	// unless GSALPHATEST is off.
 	gsTest = GSTEST_ALWAYS;
 	if(vkGsMode() && rwStateCache.gsalpha && rwStateCache.alphaTestEnable && rwStateCache.zwrite && !rwStateCache.stencilenable){
+		if(vkFlatDraw){
+			// Text is drawn with its shadow. The split above would put faint pixels of
+			// the shadow over the letters, so do the colours in order, then the depth.
+			gsColorOnly = true;
+			drawPass(topo, layout, count, first, indexed);
+			gsColorOnly = false;
+			gsTest = GSTEST_PASS;
+			gsDepthOnly = true;
+			drawPass(topo, layout, count, first, indexed);
+			gsDepthOnly = false;
+			gsTest = GSTEST_ALWAYS;
+			return;
+		}
 		gsTest = GSTEST_PASS;
 		drawPass(topo, layout, count, first, indexed);
 		gsTest = GSTEST_FAIL;

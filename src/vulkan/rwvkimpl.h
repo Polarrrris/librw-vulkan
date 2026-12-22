@@ -233,6 +233,7 @@ void vkDestroyRasterData(Raster *raster);
 
 int32 vkRegisterVertexLayout(AttribDesc *attribs, int32 numAttribs);
 void vkSetVertexBuffers(VkBuffer vbuf, VkDeviceSize voff, VkBuffer ibuf, VkDeviceSize ioff);
+extern bool vkFlatDraw;
 void vkDraw(VkPrimitiveTopology topo, int32 layout, uint32 count, uint32 first, bool indexed);
 
 void setRasterStage(uint32 stage, Raster *raster);

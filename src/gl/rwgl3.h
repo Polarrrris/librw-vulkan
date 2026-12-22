@@ -205,6 +205,8 @@ struct PS2Options
 };
 void setPS2Options(const PS2Options *opt);
 void getPS2Options(PS2Options *opt);
+// The next frames are a menu: sharp, as large as the picture in the window
+void setPS2Menu(bool32 menu);
 #endif
 void setAttribPointers(AttribDesc *attribDescs, int32 numAttribs);
 void disableAttribPointers(AttribDesc *attribDescs, int32 numAttribs);
