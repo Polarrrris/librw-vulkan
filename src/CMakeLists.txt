@@ -169,6 +169,7 @@ if(LIBRW_PLATFORM_GL3 AND LIBRW_GL3_VULKAN)
         vulkan/vkstream.cpp
         vulkan/vkworker.cpp
         vulkan/vkpass.cpp
+        vulkan/vkscreen.cpp
         vulkan/vkraster.cpp
         vulkan/vkpipe.cpp
         vulkan/vkimmed.cpp

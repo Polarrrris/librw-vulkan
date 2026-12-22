@@ -29,7 +29,7 @@ struct RwvkStream {
     bool retired = false;
 };
 
-RwvkStream *rwvkStreamOpenV3(uint32_t capacity)
+RwvkStream *rwvkStreamOpenV4(uint32_t capacity)
 {
     // Keep padded record spans and header additions inside uint32_t.
     if (capacity < sizeof(Header) + 8 || capacity > INT32_MAX) return nullptr;
@@ -361,6 +361,19 @@ bool rwvkStreamSamplerInfo(const RwvkStream *s, const void *texture, bool anisot
     return true;
 }
 
+struct ScreenHeader { uint32_t primitive, flags, vertices, indices; RwvkScreenBlock block; };
+
+static uint64_t screenBytes(const ScreenHeader &h)
+{
+    return sizeof(h) + uint64_t(h.vertices)*RWVK_SCREEN_VERTEX + uint64_t(h.indices)*2;
+}
+
+static bool validScreen(const ScreenHeader &h)
+{
+    return h.primitive >= 1 && h.primitive <= 5 && h.flags < RWVK_SCREEN_VARIANTS && h.vertices &&
+           screenBytes(h) <= INT32_MAX;
+}
+
 static uint32_t commandSize(uint32_t kind)
 {
     switch (kind) {
@@ -387,6 +400,7 @@ static uint32_t commandSize(uint32_t kind)
     case RWVK_SHADER: return sizeof(RwvkSelection);
     case RWVK_UPLOAD_VERTEX:
     case RWVK_UPLOAD_INDEX: return sizeof(RwvkUpload);
+    case RWVK_SCREEN: return sizeof(RwvkScreen);
     case RWVK_STATE: return sizeof(RwvkStateChange);
     case RWVK_BIND_VERTEX:
     case RWVK_BIND_INDEX:
@@ -450,6 +464,15 @@ RwvkStreamResult rwvkStreamEnqueue(RwvkStream *s, RwvkOp op, const void *data, u
         if (!upload.handle) return RWVK_STREAM_INVALID;
         const RwvkStreamPart parts[] = {{&upload.handle, sizeof(upload.handle)}, {upload.data, upload.bytes}};
         return writeRecord(s, op, parts, 2, out);
+    }
+    if (op == RWVK_SCREEN) {
+        const auto v = unpack<RwvkScreen>(data);
+        const ScreenHeader head = {v.primitive, v.flags, v.vertexCount, v.indexCount, v.block};
+        if (!validScreen(head) || !v.vertices || (v.indices != nullptr) != (v.indexCount != 0))
+            return RWVK_STREAM_INVALID;
+        const RwvkStreamPart parts[] = {{&head, sizeof(head)}, {v.vertices, v.vertexCount*RWVK_SCREEN_VERTEX},
+                                        {v.indices, v.indexCount*2}};
+        return writeRecord(s, op, parts, v.indexCount ? 3 : 2, out);
     }
     if (op == RWVK_SHADER) {
         RwvkSelection sel;
@@ -727,6 +750,18 @@ static bool dispatchCommand(RwvkStream *s, const RwvkDispatch *target, const uns
         if (bones) ++s->stats.boneSets;
         break;
     }
+    case RWVK_SCREEN: {
+        if (!target->screen || h.bytes < sizeof(ScreenHeader)) return false;
+        const auto v = unpack<ScreenHeader>(src);
+        if (!validScreen(v) || screenBytes(v) != h.bytes) return false;
+        const unsigned char *vertices = src + sizeof(v);
+        const RwvkScreen draw = {v.primitive, v.flags, v.vertices, v.indices, vertices,
+                                 v.indices ? vertices + size_t(v.vertices)*RWVK_SCREEN_VERTEX : nullptr, v.block};
+        target->screen(&draw);
+        ++s->stats.screens;
+        s->stats.screenBytes += h.bytes;
+        break;
+    }
     case RWVK_TEXTURE: {
         if (!target->texture) return false;
         RwvkTextureBinding binding;
@@ -751,7 +786,8 @@ bool rwvkStreamDispatch(RwvkStream *s, RwvkStreamRef ref, const RwvkDispatch *ta
         ++s->stats.consumed;
     } else {
         const bool variable = h.kind == RWVK_SHADER || h.kind == RWVK_BUILD || h.kind == RWVK_MIP ||
-                              h.kind == RWVK_UPLOAD_VERTEX || h.kind == RWVK_UPLOAD_INDEX;
+                              h.kind == RWVK_UPLOAD_VERTEX || h.kind == RWVK_UPLOAD_INDEX ||
+                              h.kind == RWVK_SCREEN;
         if (!variable && h.bytes != commandSize(h.kind)) return false;
         if (h.kind >= RWVK_BUILD) {
             if (!target->resources || !dispatchResource(s, *target->resources, src, h)) return false;

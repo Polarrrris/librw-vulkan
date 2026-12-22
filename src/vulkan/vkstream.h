@@ -2,6 +2,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <vulkan/vulkan_core.h>
+#include "vkscreen.h"
 
 // One producer, one consumer. The release store publishes each complete record.
 // Either dispatch references in order or let the consumer drain the FIFO directly.
@@ -15,6 +16,7 @@ struct RwvkStreamStats {
     uint64_t queued, layouts, draws, indexed, textures, shaders, boneSets;
     uint64_t states, bindings, releases;
     uint64_t vertexUploads, indexUploads, uploadBytes;
+    uint64_t screens, screenBytes;
     uint64_t builds, shaderReleases, textureCreates, textureReleases, samplers, mips, borrowedMips, mipBytes;
     uint64_t targetCreates, targetReleases, targetBinds, copies, views, clears, starts, swaps, readbacks;
     uint32_t peak;
@@ -25,7 +27,7 @@ enum RwvkStreamResult { RWVK_STREAM_OK, RWVK_STREAM_FULL, RWVK_STREAM_INVALID };
 enum RwvkOp : uint32_t {
     RWVK_LAYOUT = 2, RWVK_DRAW, RWVK_INDEXED, RWVK_TEXTURE, RWVK_SHADER, RWVK_STATE,
     RWVK_BIND_VERTEX, RWVK_BIND_INDEX, RWVK_RELEASE_VERTEX, RWVK_RELEASE_INDEX,
-    RWVK_UPLOAD_VERTEX, RWVK_UPLOAD_INDEX,
+    RWVK_UPLOAD_VERTEX, RWVK_UPLOAD_INDEX, RWVK_SCREEN,
     RWVK_BUILD, RWVK_DELETE_PROGRAM, RWVK_INIT_TEXTURE, RWVK_DELETE_TEXTURE,
     RWVK_SET_SAMPLER, RWVK_MIP, RWVK_BORROW_MIP, RWVK_COPY_BACK,
     RWVK_CREATE_TARGET, RWVK_DELETE_TARGET, RWVK_SELECT_TARGET, RWVK_VIEWPORT, RWVK_CLEAR,
@@ -128,12 +130,15 @@ struct RwvkDispatch {
     // Copy the payload before returning. Failure leaves the record unread.
     bool (*upload)(void *handle, const void *data, uint32_t bytes, bool index);
     const RwvkResourceDispatch *resources;
+    // Independent of the client buffers, layout and selected shader. It uses
+    // the state commands and texture slot zero that precede it in the stream.
+    void (*screen)(const RwvkScreen *);
 };
 #define RWVK_STREAM_API __attribute__((visibility("default")))
 extern "C" {
-// V3 adds the rectangle to the clear record and callback. Reject mixed pairs at link/load.
-RWVK_STREAM_API RwvkStream *rwvkStreamOpenV3(uint32_t capacity);
-static inline RwvkStream *rwvkStreamOpen(uint32_t capacity) { return rwvkStreamOpenV3(capacity); }
+// V4 adds the self-contained screen draw and its callback. Reject mixed pairs at link/load.
+RWVK_STREAM_API RwvkStream *rwvkStreamOpenV4(uint32_t capacity);
+static inline RwvkStream *rwvkStreamOpen(uint32_t capacity) { return rwvkStreamOpenV4(capacity); }
 // Consumer-only, also usable on the context thread after the worker joins.
 RWVK_STREAM_API bool rwvkStreamAdopt(RwvkStream *, RwvkOwner, void *object, RwvkDestroy destroy,
                                     void *colour = nullptr, bool built = true);

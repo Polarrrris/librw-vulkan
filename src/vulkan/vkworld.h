@@ -60,6 +60,7 @@ extern "C" {
 RWVK_WORLD RwvkWorld *rwvkWorldOpen(VkPhysicalDevice gpu, VkDevice device);
 // Call only after all pipeline workers and device work have finished.
 RWVK_WORLD void rwvkWorldClose(RwvkWorld *world, RwvkWorldStats *stats);
+RWVK_WORLD VkDevice rwvkWorldDevice(const RwvkWorld *world);
 RWVK_WORLD VkResult rwvkModule(VkDevice device, const uint32_t *code, size_t bytes, VkShaderModule *out);
 // Standalone post stages belong to the caller; program modules belong to the world.
 RWVK_WORLD VkShaderModule rwvkBuildStage(VkDevice, const char *, bool vertex, uint64_t key, RwvkShaderCache *);

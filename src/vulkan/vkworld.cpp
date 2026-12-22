@@ -88,6 +88,8 @@ VkShaderModule rwvkBuildStage(VkDevice device, const char *source, bool vertex, 
     return ok ? result.module : VK_NULL_HANDLE;
 }
 
+VkDevice rwvkWorldDevice(const RwvkWorld *w) { return w ? w->device : VK_NULL_HANDLE; }
+
 bool rwvkBuildProgram(RwvkWorld *w, const char *vs, const char *fs, uint64_t vk, uint64_t fk,
                       RwvkShaderCache *cache, RwvkProgram *out)
 {
