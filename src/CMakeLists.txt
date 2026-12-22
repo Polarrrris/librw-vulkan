@@ -161,6 +161,7 @@ if(LIBRW_PLATFORM_GL3 AND LIBRW_GL3_VULKAN)
         vulkan/rwvkimpl.h
         vulkan/vkdevice.cpp
         vulkan/vkdraw.cpp
+        vulkan/vkhost.cpp
         vulkan/vkworld.cpp
         vulkan/vkmaterial.cpp
         vulkan/vkframe.cpp
