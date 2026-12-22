@@ -78,6 +78,8 @@ destroyNativeData(void *object, int32, int32)
 	return object;
 }
 
+bool32 haveNativeGeometry;
+
 Stream*
 readNativeData(Stream *stream, int32, void *object, int32, int32)
 {
@@ -93,6 +95,7 @@ readNativeData(Stream *stream, int32, void *object, int32, int32)
 		RWERROR((ERR_PLATFORM, platform));
 		return nil;
 	}
+	haveNativeGeometry = 1;
 	InstanceDataHeader *header = rwNewT(InstanceDataHeader, 1, MEMDUR_EVENT | ID_GEOMETRY);
 	geometry->instData = header;
 	header->platform = PLATFORM_PS2;

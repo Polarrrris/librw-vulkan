@@ -192,6 +192,16 @@ void im2DRenderIndexedPrimitiveCustom(PrimitiveType primType, AttribDesc *attrib
 // PS2 mode (RW_VK_PS2): size of the emulated frame buffer, false if the mode is off.
 // Screen coordinates are still those of the camera raster.
 bool32 ps2FrameSize(int32 *width, int32 *height);
+// Can be changed at any time, takes effect with the next frame.
+// The RW_VK_PS2* environment variables have priority when the engine starts.
+struct PS2Options
+{
+	bool32 enabled;
+	int32 width, height;	// of the frame buffer, 0: same as the window
+	bool32 flicker;		// blend neighbouring lines like the PS2's video output
+};
+void setPS2Options(const PS2Options *opt);
+void getPS2Options(PS2Options *opt);
 #endif
 void setAttribPointers(AttribDesc *attribDescs, int32 numAttribs);
 void disableAttribPointers(AttribDesc *attribDescs, int32 numAttribs);

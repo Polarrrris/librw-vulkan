@@ -203,6 +203,9 @@ static uint32 sceneW = 640, sceneH = 448;
 static bool sceneNearest;	// RW_VK_PS2_FILTER=nearest
 static bool sceneGs;		// the GS's math and alpha test. RW_VK_PS2_GS=0: off
 static bool sceneFlicker;	// blend neighbouring lines like the PS2's video output. RW_VK_PS2_FLICKER=0: off
+static bool sceneNoGs;
+static PS2Options ps2Wanted = { 0, 640, 448, 1 };
+static bool ps2Changed;		// ps2Wanted isn't in effect yet
 static bool scene16Bit;		// RW_VK_PS2_16BIT=1: dithered 16 bit frame buffer
 static VkExtent2D sceneExtent;	// of what cameras render to
 static VkImage sceneImage;
@@ -356,11 +359,15 @@ addRingChunk(Frame *f)
 	f->chunks.push_back(c);
 }
 
+static void changeSceneMode(void);
+
 static void
 beginFrameSlot(void)
 {
 	if(frameActive)
 		return;
+	if(ps2Changed)
+		changeSceneMode();
 	Frame *f = &frames[curFrame];
 	if(f->submitted){
 		VKCHECK(vkWaitForFences(vkGlobals.device, 1, &f->fence, VK_TRUE, UINT64_MAX));
@@ -999,6 +1006,70 @@ destroyRenderPasses(void)
 	vkDestroyRenderPass(vkGlobals.device, rpTarget, nil);
 	if(rpOutput) vkDestroyRenderPass(vkGlobals.device, rpOutput, nil);
 	rpOutput = VK_NULL_HANDLE;
+}
+
+// what follows from ps2Wanted
+static void
+chooseSceneMode(void)
+{
+	ps2Changed = false;
+	sceneMode = !!ps2Wanted.enabled;
+	int32 max = vkGlobals.props.limits.maxImageDimension2D;
+	sceneNative = ps2Wanted.width == 0 || ps2Wanted.height == 0;
+	sceneW = std::min(max, std::max(64, ps2Wanted.width));
+	sceneH = std::min(max, std::max(64, ps2Wanted.height));
+	sceneGs = sceneMode && !sceneNoGs;
+	sceneFlicker = !!ps2Wanted.flicker;
+
+	// multisampling: the largest supported count not above what was asked for
+	{
+		VkSampleCountFlags ok = vkGlobals.props.limits.framebufferColorSampleCounts &
+			vkGlobals.props.limits.framebufferDepthSampleCounts;
+		msaaSamples = VK_SAMPLE_COUNT_1_BIT;
+		for(uint32 c = 2; c <= 16 && c <= wantSamples && !sceneMode; c *= 2)
+			if(ok & c)
+				msaaSamples = (VkSampleCountFlagBits)c;
+	}
+
+	createRenderPass();
+	if(sceneMode)
+		fprintf(stderr, "librw vulkan: PS2 mode, scene %s\n", sceneNative ? "at window size" :
+			(std::to_string(sceneW) + "x" + std::to_string(sceneH)).c_str());
+}
+
+void
+setPS2Options(const PS2Options *opt)
+{
+	if(opt->enabled == ps2Wanted.enabled && opt->width == ps2Wanted.width &&
+	   opt->height == ps2Wanted.height && opt->flicker == ps2Wanted.flicker)
+		return;
+	ps2Wanted = *opt;
+	ps2Changed = true;
+}
+
+void
+getPS2Options(PS2Options *opt)
+{
+	*opt = ps2Wanted;
+}
+
+static void createOutput(void);
+static void destroyOutput(void);
+
+// Between two frames: rebuild all that depends on the mode
+static void
+changeSceneMode(void)
+{
+	VKCHECK(vkDeviceWaitIdle(vkGlobals.device));
+	destroyOutput();
+	vkDestroyPipelines();
+	destroyRenderPasses();
+	chooseSceneMode();
+	vkReloadShaders();
+	createOutput();
+	// everything is drawn only once this has worked, acquireImage tries again
+	recreateSwapchain();
+	vkPrewarmPipelines(nil);
 }
 
 void vkResetDrawState(void);	// vkdraw.cpp
@@ -1897,40 +1968,29 @@ startVulkan(void)
 	assert(depthFormat != VK_FORMAT_UNDEFINED);
 
 	{
-		const char *e = getenv("RW_VK_PS2");
-		sceneMode = e && atoi(e) != 0;
-		e = getenv("RW_VK_PS2_RES");
-		sceneNative = e && strcmp(e, "native") == 0;
+		// only the first time, the options may have been changed when the engine restarts
+		static bool envDone;
+		const char *e = envDone ? nil : getenv("RW_VK_PS2");
+		if(e) ps2Wanted.enabled = atoi(e) != 0;
+		e = envDone ? nil : getenv("RW_VK_PS2_RES");
 		unsigned w, h;
-		if(e && sscanf(e, "%ux%u", &w, &h) == 2 && w >= 64 && h >= 64 &&
-		   w <= vkGlobals.props.limits.maxImageDimension2D && h <= vkGlobals.props.limits.maxImageDimension2D){
-			sceneW = w;
-			sceneH = h;
+		if(e && strcmp(e, "native") == 0)
+			ps2Wanted.width = ps2Wanted.height = 0;
+		else if(e && sscanf(e, "%ux%u", &w, &h) == 2){
+			ps2Wanted.width = w;
+			ps2Wanted.height = h;
 		}
+		e = envDone ? nil : getenv("RW_VK_PS2_FLICKER");
+		envDone = true;
+		if(e) ps2Wanted.flicker = atoi(e) != 0;
 		e = getenv("RW_VK_PS2_FILTER");
 		sceneNearest = e && strcmp(e, "nearest") == 0;
 		e = getenv("RW_VK_PS2_GS");
-		sceneGs = sceneMode && !(e && atoi(e) == 0);
-		e = getenv("RW_VK_PS2_FLICKER");
-		sceneFlicker = !(e && atoi(e) == 0);
+		sceneNoGs = e && atoi(e) == 0;
 		e = getenv("RW_VK_PS2_16BIT");
 		scene16Bit = e && atoi(e) != 0;
 	}
-
-	// multisampling: the largest supported count not above what was asked for
-	{
-		VkSampleCountFlags ok = vkGlobals.props.limits.framebufferColorSampleCounts &
-			vkGlobals.props.limits.framebufferDepthSampleCounts;
-		msaaSamples = VK_SAMPLE_COUNT_1_BIT;
-		for(uint32 c = 2; c <= 16 && c <= wantSamples && !sceneMode; c *= 2)
-			if(ok & c)
-				msaaSamples = (VkSampleCountFlagBits)c;
-	}
-
-	createRenderPass();
-	if(sceneMode)
-		fprintf(stderr, "librw vulkan: PS2 mode, scene %s\n", sceneNative ? "at window size" :
-			(std::to_string(sceneW) + "x" + std::to_string(sceneH)).c_str());
+	chooseSceneMode();
 
 	// frames
 	for(int i = 0; i < VK_NUM_FRAMES; i++){
@@ -2120,7 +2180,9 @@ destroyOutput(void)
 	vkDestroyPipeline(vkGlobals.device, outputPipe, nil);
 	vkDestroyPipelineLayout(vkGlobals.device, outputLayout, nil);
 	vkDestroySampler(vkGlobals.device, outputSampler, nil);
-	outputSet = VK_NULL_HANDLE;	// goes with the pool
+	if(outputSet != VK_NULL_HANDLE)
+		vkFreeDescriptorSets(vkGlobals.device, vkGlobals.descPool, 1, &outputSet);
+	outputSet = VK_NULL_HANDLE;
 }
 
 void vkCreateWhiteTexture(void);	// vkraster.cpp

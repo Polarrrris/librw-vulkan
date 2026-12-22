@@ -17,6 +17,7 @@
 
 #ifdef RW_VULKAN
 
+#include "../ps2/rwps2.h"
 #include "rwvkimpl.h"
 
 #define PLUGIN_ID 0
@@ -757,11 +758,10 @@ makeModule(const uint32_t *code, size_t size)
 
 #define MOD(x) makeModule(x, sizeof(x))
 
-void
-vkCreateShaders(void)
+// the modules of the current mode
+static void
+loadBuiltinModules(void)
 {
-	vkRegisterBuiltinUniforms();
-
 	bool gs = vkGsMode();
 	VkShaderModule def = gs ? MOD(spv_default_gs_vs) : MOD(spv_default_vs);
 	VkShaderModule defFL = gs ? MOD(spv_default_fl_gs_vs) : MOD(spv_default_fl_vs);
@@ -790,11 +790,47 @@ vkCreateShaders(void)
 		{ im3d, simple, IN_IM },
 	};
 	for(int i = 0; i < SH_NUM; i++){
+		builtinData[i].vs = defs[i].vs;
+		builtinData[i].fs = defs[i].fs;
+		builtinData[i].inputMask = defs[i].in;
+	}
+}
+
+static void
+destroyBuiltinModules(void)
+{
+	std::vector<VkShaderModule> mods;
+	for(int i = 0; i < SH_NUM; i++){
+		mods.push_back(builtinData[i].vs);
+		mods.push_back(builtinData[i].fs);
+	}
+	for(size_t i = 0; i < mods.size(); i++){
+		if(mods[i] == VK_NULL_HANDLE) continue;
+		VkShaderModule m = mods[i];
+		vkDestroyShaderModule(vkGlobals.device, m, nil);
+		for(size_t j = i; j < mods.size(); j++)
+			if(mods[j] == m) mods[j] = VK_NULL_HANDLE;
+	}
+}
+
+// PS2 mode was switched on or off
+void
+vkReloadShaders(void)
+{
+	destroyBuiltinModules();
+	loadBuiltinModules();
+	alphaStateDirty = true;
+}
+
+void
+vkCreateShaders(void)
+{
+	vkRegisterBuiltinUniforms();
+
+	loadBuiltinModules();
+	for(int i = 0; i < SH_NUM; i++){
 		VkShaderData *sd = &builtinData[i];
 		sd->id = i;
-		sd->vs = defs[i].vs;
-		sd->fs = defs[i].fs;
-		sd->inputMask = defs[i].in;
 		sd->numTexStages = i >= SH_ENV && i <= SH_ENV_FL_NOAT ? 2 : 1;
 		sd->generic = false;
 		sd->blockSize = 0;
@@ -843,19 +879,9 @@ vkDestroyShaders(void)
 	for(int i = SH_NUM; i < VK_MAX_SHADERS; i++)
 		if(shaderTable[i])
 			shaderTable[i]->shader->destroy();
-	std::vector<VkShaderModule> mods;
-	for(int i = 0; i < SH_NUM; i++){
-		mods.push_back(builtinData[i].vs);
-		mods.push_back(builtinData[i].fs);
+	destroyBuiltinModules();
+	for(int i = 0; i < SH_NUM; i++)
 		shaderTable[i] = nil;
-	}
-	for(size_t i = 0; i < mods.size(); i++){
-		if(mods[i] == VK_NULL_HANDLE) continue;
-		VkShaderModule m = mods[i];
-		vkDestroyShaderModule(vkGlobals.device, m, nil);
-		for(size_t j = i; j < mods.size(); j++)
-			if(mods[j] == m) mods[j] = VK_NULL_HANDLE;
-	}
 }
 
 /*
@@ -1556,7 +1582,7 @@ drawPass(VkPrimitiveTopology topo, int32 layout, uint32 count, uint32 first, boo
 	k.zwrite = rwStateCache.zwrite && gsTest != GSTEST_FAIL ? 1 : 0;
 	k.cull = rwStateCache.cullmode == CULLBACK ? 1 :
 		rwStateCache.cullmode == CULLFRONT ? 2 : 0;
-	if(vkGsMode())	// the GS can't cull, and PS2 models have faces of both windings
+	if(vkGsMode() || ps2::haveNativeGeometry)	// the GS can't cull, and PS2 models have faces of both windings
 		k.cull = 0;
 	k.stencil = rwStateCache.stencilenable ? 1 : 0;
 	if(k.stencil){

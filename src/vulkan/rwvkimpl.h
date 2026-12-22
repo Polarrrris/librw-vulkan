@@ -261,6 +261,7 @@ bool32 rasterFromImage(Raster *raster, Image *image);
 Image *rasterToImage(Raster *raster);
 
 void vkCreateShaders(void);
+void vkReloadShaders(void);
 void vkDestroyShaders(void);
 void vkDestroyPipelines(void);
 
