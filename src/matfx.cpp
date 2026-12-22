@@ -9,6 +9,7 @@
 #include "rwpipeline.h"
 #include "rwobjects.h"
 #include "rwengine.h"
+#include "rwrender.h"
 #include "rwanim.h"
 #include "rwplugins.h"
 #include "ps2/rwps2.h"
@@ -135,6 +136,11 @@ MatFX::setEffects(Material *mat, uint32 type)
 		matfx->fx[1].type = DUAL;
 		break;
 	}
+	int32 dual = matfx->getEffectIndex(DUAL);
+	if(dual >= 0){
+		matfx->fx[dual].dual.srcBlend = BLENDSRCALPHA;
+		matfx->fx[dual].dual.dstBlend = BLENDINVSRCALPHA;
+	}
 }
 
 uint32
@@ -166,11 +172,11 @@ MatFX::setBumpTexture(Texture *t)
 {
 	int32 i = this->getEffectIndex(BUMPMAP);
 	if(i >= 0){
+		if(t)
+			t->addRef();
 		if(this->fx[i].bump.tex)
 			this->fx[i].bump.tex->destroy();
 		this->fx[i].bump.tex = t;
-		if(t)
-			t->addRef();
 	}
 }
 
@@ -205,11 +211,11 @@ MatFX::setEnvTexture(Texture *t)
 {
 	int32 i = this->getEffectIndex(ENVMAP);
 	if(i >= 0){
+		if(t)
+			t->addRef();
 		if(this->fx[i].env.tex)
 			this->fx[i].env.tex->destroy();
 		this->fx[i].env.tex = t;
-		if(t)
-			t->addRef();
 	}
 }
 
@@ -279,11 +285,11 @@ MatFX::setDualTexture(Texture *t)
 {
 	int32 i = this->getEffectIndex(DUAL);
 	if(i >= 0){
+		if(t)
+			t->addRef();
 		if(this->fx[i].dual.tex)
 			this->fx[i].dual.tex->destroy();
 		this->fx[i].dual.tex = t;
-		if(t)
-			t->addRef();
 	}
 }
 
@@ -367,6 +373,7 @@ destroyMaterialMatFX(void *object, int32 offset, int32)
 	if(matfx){
 		clearMatFX(matfx);
 		rwFree(matfx);
+		*PLUGINOFFSET(MatFX*, object, offset) = nil;
 	}
 	return object;
 }

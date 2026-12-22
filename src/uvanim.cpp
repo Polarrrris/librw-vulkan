@@ -51,6 +51,8 @@ UVAnimDictionary::destroy(void)
 		cust->destroy(de->anim);
 		rwFree(de);
 	}
+	if(currentUVAnimDictionary == this)
+		currentUVAnimDictionary = nil;
 	rwFree(this);
 }
 
@@ -194,7 +196,7 @@ uvAnimLinearInterpCB(void *out, void *in1, void *in2, float32 t, void *custom)
 	UVAnimInterpFrame *intf = (UVAnimInterpFrame*)out;
 	UVAnimKeyFrame *kf1 = (UVAnimKeyFrame*)in1;
 	UVAnimKeyFrame *kf2 = (UVAnimKeyFrame*)in2;
-	float32 f = (t - kf1->time) / (kf2->time - kf1->time);
+	float32 f = kf1->time == kf2->time ? 0.0f : (t - kf1->time) / (kf2->time - kf1->time);
 	intf->uv[0] = (kf2->uv[0] - kf1->uv[0])*f + kf1->uv[0];
 	intf->uv[1] = (kf2->uv[1] - kf1->uv[1])*f + kf1->uv[1];
 	intf->uv[2] = (kf2->uv[2] - kf1->uv[2])*f + kf1->uv[2];
@@ -237,10 +239,10 @@ uvAnimParamInterpCB(void *out, void *in1, void *in2, float32 t, void *custom)
 	UVAnimInterpFrame *intf = (UVAnimInterpFrame*)out;
 	UVAnimKeyFrame *kf1 = (UVAnimKeyFrame*)in1;
 	UVAnimKeyFrame *kf2 = (UVAnimKeyFrame*)in2;
-	float32 f = (t - kf1->time) / (kf2->time - kf1->time);
+	float32 f = kf1->time == kf2->time ? 0.0f : (t - kf1->time) / (kf2->time - kf1->time);
 
 	float32 a = kf2->uv[0] - kf1->uv[0];
-	while(a < (float)M_PI) a += 2 * (float)M_PI;
+	while(a < -(float)M_PI) a += 2 * (float)M_PI;
 	while(a > (float)M_PI) a -= 2 * (float)M_PI;
 	intf->uv[0] = a*f + kf1->uv[0];
 	intf->uv[1] = (kf2->uv[1] - kf1->uv[1])*f + kf1->uv[1];
@@ -311,9 +313,12 @@ destroyUVAnim(void *object, int32 offset, int32)
 			UVAnimCustomData *custom =
 				UVAnimCustomData::get(ip->currentAnim);
 			custom->destroy(ip->currentAnim);
-			rwFree(ip);
+			ip->destroy();
 		}
 	}
+	for(int32 i = 0; i < 2; i++)
+		if(uvanim->uv[i])
+			uvanim->uv[i]->destroy();
 	return object;
 }
 
@@ -332,9 +337,24 @@ copyUVAnim(void *dst, void *src, int32 offset, int32)
 			dstip = AnimInterpolator::create(anim->getNumNodes(),
 				anim->interpInfo->interpKeyFrameSize);
 			dstip->setCurrentAnim(anim);
+			dstip->addTime(srcip->currentTime);
 			custom->refCount++;
 			dstuvanim->interp[i] = dstip;
 		}
+	}
+	for(int32 i = 0; i < 2; i++)
+		if(srcuvanim->uv[i]){
+			dstuvanim->uv[i] = Matrix::create();
+			*dstuvanim->uv[i] = *srcuvanim->uv[i];
+		}
+	// MatFX only borrows the matrices and has copied the source's.
+	MatFX *mfx = MatFX::get((Material*)dst);
+	if(mfx && MatFX::get((Material*)src) != mfx){
+		Matrix *base, *dual;
+		mfx->getUVTransformMatrices(&base, &dual);
+		if(base && base == srcuvanim->uv[0]) base = dstuvanim->uv[0];
+		if(dual && dual == srcuvanim->uv[1]) dual = dstuvanim->uv[1];
+		mfx->setUVTransformMatrices(base, dual);
 	}
 	return dst;
 }
@@ -350,7 +370,10 @@ makeDummyAnimation(const char *name)
 	custom->refCount = 1;
 	UVAnimKeyFrame *frames = (UVAnimKeyFrame*)anim->keyframes;
 	frames[0].time = 0.0;
-	frames[0].prev = nil;
+	frames[0].prev = &frames[1];
+	static const float32 identity[6] = { 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f };
+	memcpy(frames[0].uv, identity, sizeof(identity));
+	memcpy(frames[1].uv, identity, sizeof(identity));
 	frames[1].time = 1.0;
 	frames[1].prev = &frames[0];
 	return anim;
@@ -377,6 +400,8 @@ readUVAnim(Stream *stream, int32, void *object, int32 offset, int32)
 				anim = makeDummyAnimation(name);
 				if(currentUVAnimDictionary)
 					currentUVAnimDictionary->add(anim);
+				else	// only the interpolator will hold it
+					UVAnimCustomData::get(anim)->refCount = 0;
 			}
 			UVAnimCustomData *custom = UVAnimCustomData::get(anim);
 			AnimInterpolator *interp;
@@ -436,7 +461,13 @@ uvanimOpen(void *object, int32 offset, int32 size)
 	registerUVAnimInterpolator();
 	return object;
 }
-static void *uvanimClose(void *object, int32 offset, int32 size) { return object; }
+static void*
+uvanimClose(void *object, int32 offset, int32 size)
+{
+	AnimInterpolatorInfo::unregisterInterp(AnimInterpolatorInfo::find(0x1C0));
+	AnimInterpolatorInfo::unregisterInterp(AnimInterpolatorInfo::find(0x1C1));
+	return object;
+}
 
 void
 registerUVAnimPlugin(void)
@@ -489,7 +520,7 @@ UVAnim::applyUpdate(Material *mat)
 		for(j = 0; j < ip->numNodes; j++){
 			InterpFrameHeader *f = ip->getInterpFrame(j);
 			uv = custom->nodeToUVChannel[j];
-			if(uv < 2 && uvanim->uv[uv]){
+			if(uv >= 0 && uv < 2 && uvanim->uv[uv]){
 				ip->applyCB(&m, f);
 				uvanim->uv[uv]->transform(&m, COMBINEPRECONCAT);
 			}

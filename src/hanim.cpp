@@ -151,45 +151,68 @@ HAnimHierarchy::find(Frame *f)
 void
 HAnimHierarchy::updateMatrices(void)
 {
-	// TODO: handle more (all!) cases
+	// TODO: sub hierarchies
 
-	Matrix rootMat, animMat;
-	Matrix *curMat, *parentMat;
-	Matrix **sp, *stack[64];
-	Frame *frm, *parfrm;
-	int32 i;
+	Matrix animMat, parentMat, result, world;
+	Matrix *sp, stack[64];
 	AnimInterpolator *anim = this->interpolator;
+	Matrix *out = this->flags&NOMATRICES ? nil : this->matrices;
+	bool32 local = out && this->flags&LOCALSPACEMATRICES;
+	Frame *root = this->parentFrame;
+	bool32 updateLTMs = root && this->flags&UPDATELTMS;
+
+	if(anim->applyCB == nil)	// no animation yet
+		return;
+	world.setIdentity();
+	if(root && root->getParent() && (!local || updateLTMs))
+		world = *root->getParent()->getLTM();
+	if(local)
+		parentMat.setIdentity();
+	else
+		parentMat = world;
+	if(updateLTMs && !root->root->dirty()){
+		// The LTMs are set here, what is attached to the frames has still to follow.
+		engine->frameDirtyList.add(&root->root->inDirtyList);
+		root->root->object.privateFlags |= Frame::HIERARCHYSYNCOBJ;
+	}
 
 	sp = stack;
-	curMat = this->matrices;
-
-	frm = this->parentFrame;
-	if(frm && (parfrm = frm->getParent()) && !(this->flags&LOCALSPACEMATRICES))
-		rootMat = *parfrm->getLTM();
-	else
-		rootMat.setIdentity();
-	parentMat = &rootMat;
-	*sp++ = parentMat;
 	HAnimNodeInfo *node = this->nodeInfo;
-	for(i = 0; i < this->numNodes; i++){
+	for(int32 i = 0; i < this->numNodes; i++, node++){
+		animMat.flags = 0;
 		anim->applyCB(&animMat, anim->getInterpFrame(i));
+		Matrix::mult(&result, &animMat, &parentMat);
+		if(out)
+			out[i] = result;
 
-		// TODO: here we could update local matrices
+		if(node->frame && this->flags&UPDATEMODELLINGMATRICES){
+			node->frame->matrix = animMat;
+			if(!updateLTMs)
+				node->frame->updateObjects();
+		}
+		if(node->frame && updateLTMs){
+			if(local)
+				Matrix::mult(&node->frame->ltm, &result, &world);
+			else
+				node->frame->ltm = result;
+			node->frame->object.privateFlags &= ~Frame::SUBTREESYNCLTM;
+			node->frame->object.privateFlags |= Frame::SUBTREESYNCOBJ;
+		}
 
-		Matrix::mult(curMat, &animMat, parentMat);
-
-		// TODO: here we could update LTM
-
-		if(node->flags & PUSH)
+		switch(node->flags & (PUSH|POP)){
+		case PUSH:
+			assert(sp < &stack[64]);
 			*sp++ = parentMat;
-		parentMat = curMat;
-		if(node->flags & POP)
-			parentMat = *--sp;
-		assert(sp >= stack);
-		assert(sp <= &stack[64]);
-
-		node++;
-		curMat++;
+			// fall through
+		case 0:
+			parentMat = result;
+			break;
+		case POP:
+			// the last node pops once too often
+			if(sp > stack)
+				parentMat = *--sp;
+			break;
+		}
 	}
 }
 

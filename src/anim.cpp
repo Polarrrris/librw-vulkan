@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <assert.h>
+#include <math.h>
 
 #include "rwbase.h"
 #include "rwerror.h"
@@ -109,6 +110,8 @@ Animation::streamRead(Stream *stream)
 		return nil;
 	int32 typeID = stream->readI32();
 	AnimInterpolatorInfo *interpInfo = AnimInterpolatorInfo::find(typeID);
+	if(interpInfo == nil)
+		return nil;
 	int32 numFrames = stream->readI32();
 	int32 flags = stream->readI32();
 	float duration = stream->readF32();
@@ -205,7 +208,11 @@ AnimInterpolator::create(int32 numNodes, int32 maxFrameSize)
 	interp->maxInterpKeyFrameSize = maxFrameSize;
 	interp->currentInterpKeyFrameSize = maxFrameSize;
 	interp->currentAnimKeyFrameSize = -1;
-	interp->numNodes = numNodes;;
+	interp->numNodes = numNodes;
+	interp->applyCB = nil;
+	interp->blendCB = nil;
+	interp->interpCB = nil;
+	interp->addCB = nil;
 
 	return interp;
 }
@@ -258,12 +265,18 @@ AnimInterpolator::addTime(float32 t)
 	int32 i;
 	if(t <= 0.0f)
 		return;
-	this->currentTime += t;
-	// reset animation
-	if(this->currentTime > this->currentAnim->duration){
+	float32 time = this->currentTime + t;
+	float32 duration = this->currentAnim->duration;
+	// loop, keeping what is left of the time
+	if(time > duration){
 		this->setCurrentAnim(this->currentAnim);
-		return;
+		if(duration <= 0.0f)
+			return;
+		time = fmodf(time, duration);
+		if(time == 0.0f)
+			time = duration;
 	}
+	this->currentTime = time;
 	KeyFrameHeader *last = this->getAnimFrame(this->currentAnim->numFrames);
 	KeyFrameHeader *next = (KeyFrameHeader*)this->nextFrame;
 	InterpFrameHeader *ifrm = nil;
