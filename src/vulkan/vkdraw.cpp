@@ -17,6 +17,7 @@
 
 #ifdef RW_VULKAN
 
+#include "../ps2/rwps2.h"
 #include "rwvkimpl.h"
 #include "vkborrow.h"
 
@@ -80,6 +81,11 @@ struct RwStateCache {
 static RwStateCache rwStateCache;
 
 static bool alphaStateDirty = true;
+// PS2 mode, see vkDraw
+enum GsTest { GSTEST_ALWAYS, GSTEST_PASS, GSTEST_FAIL };
+static int32 gsTest;
+static bool gsColorOnly, gsDepthOnly;
+bool vkFlatDraw;	// set by Im2D: all vertices have the same depth
 static bool fogStateDirty = true;
 
 void
@@ -577,7 +583,19 @@ setMaterial(const RGBA &color, const SurfaceProperties &surfaceprops, float extr
 static void
 updateStateUniforms(void)
 {
-	if(alphaStateDirty){
+	if(vkGsMode()){
+		// 0x40 is what RW's PS2 driver tests against (TEST_1 = 0x5140b)
+		float32 ref[3] = { gsTest == GSTEST_PASS ? 64.0f/128.0f : -1000.0f,
+			gsTest == GSTEST_FAIL ? 64.0f/128.0f : 1000.0f,
+			rwStateCache.texstage[0].raster ? 0.0f : 1.0f };
+		// GSALPHATEST off: the game's own test
+		if(!rwStateCache.gsalpha && rwStateCache.alphaTestEnable && alphaFunc == ALPHAGREATEREQUAL)
+			ref[0] = alphaRef;
+		if(memcmp(ref, uniformDraw.alphaRef, sizeof(ref)) != 0){
+			memcpy(uniformDraw.alphaRef, ref, sizeof(ref));
+			uniformDirty[UB_DRAW] = true;
+		}
+	}else if(alphaStateDirty){
 		switch(alphaFunc){
 		case ALPHAALWAYS:
 		default:
@@ -746,23 +764,23 @@ makeModule(const uint32_t *code, size_t size)
 
 #define MOD(x) makeModule(x, sizeof(x))
 
-void
-vkCreateShaders(void)
+// the modules of the current mode
+static void
+loadBuiltinModules(void)
 {
-	vkRegisterBuiltinUniforms();
-
-	VkShaderModule def = MOD(spv_default_vs);
-	VkShaderModule defFL = MOD(spv_default_fl_vs);
-	VkShaderModule skin = MOD(spv_skin_vs);
-	VkShaderModule skinFL = MOD(spv_skin_fl_vs);
-	VkShaderModule env = MOD(spv_env_vs);
-	VkShaderModule envFL = MOD(spv_env_fl_vs);
-	VkShaderModule im2d = MOD(spv_im2d_vs);
-	VkShaderModule im3d = MOD(spv_im3d_vs);
-	VkShaderModule simple = MOD(spv_simple_fs);
-	VkShaderModule simpleNoAT = MOD(spv_simple_noat_fs);
-	VkShaderModule envfs = MOD(spv_env_fs);
-	VkShaderModule envfsNoAT = MOD(spv_env_noat_fs);
+	bool gs = vkGsMode();
+	VkShaderModule def = gs ? MOD(spv_default_gs_vs) : MOD(spv_default_vs);
+	VkShaderModule defFL = gs ? MOD(spv_default_fl_gs_vs) : MOD(spv_default_fl_vs);
+	VkShaderModule skin = gs ? MOD(spv_skin_gs_vs) : MOD(spv_skin_vs);
+	VkShaderModule skinFL = gs ? MOD(spv_skin_fl_gs_vs) : MOD(spv_skin_fl_vs);
+	VkShaderModule env = gs ? MOD(spv_env_gs_vs) : MOD(spv_env_vs);
+	VkShaderModule envFL = gs ? MOD(spv_env_fl_gs_vs) : MOD(spv_env_fl_vs);
+	VkShaderModule im2d = gs ? MOD(spv_im2d_gs_vs) : MOD(spv_im2d_vs);
+	VkShaderModule im3d = gs ? MOD(spv_im3d_gs_vs) : MOD(spv_im3d_vs);
+	VkShaderModule simple = gs ? MOD(spv_simple_gs_fs) : MOD(spv_simple_fs);
+	VkShaderModule simpleNoAT = gs ? simple : MOD(spv_simple_noat_fs);
+	VkShaderModule envfs = gs ? MOD(spv_env_gs_fs) : MOD(spv_env_fs);
+	VkShaderModule envfsNoAT = gs ? envfs : MOD(spv_env_noat_fs);
 
 	const uint32 IN_DEFAULT = 1<<0 | 1<<1 | 1<<2 | 1<<5;
 	const uint32 IN_SKIN = IN_DEFAULT | 1<<3 | 1<<4;
@@ -778,11 +796,47 @@ vkCreateShaders(void)
 		{ im3d, simple, IN_IM },
 	};
 	for(int i = 0; i < SH_NUM; i++){
+		builtinData[i].vs = defs[i].vs;
+		builtinData[i].fs = defs[i].fs;
+		builtinData[i].inputMask = defs[i].in;
+	}
+}
+
+static void
+destroyBuiltinModules(void)
+{
+	std::vector<VkShaderModule> mods;
+	for(int i = 0; i < SH_NUM; i++){
+		mods.push_back(builtinData[i].vs);
+		mods.push_back(builtinData[i].fs);
+	}
+	for(size_t i = 0; i < mods.size(); i++){
+		if(mods[i] == VK_NULL_HANDLE) continue;
+		VkShaderModule m = mods[i];
+		vkDestroyShaderModule(vkGlobals.device, m, nil);
+		for(size_t j = i; j < mods.size(); j++)
+			if(mods[j] == m) mods[j] = VK_NULL_HANDLE;
+	}
+}
+
+// PS2 mode was switched on or off
+void
+vkReloadShaders(void)
+{
+	destroyBuiltinModules();
+	loadBuiltinModules();
+	alphaStateDirty = true;
+}
+
+void
+vkCreateShaders(void)
+{
+	vkRegisterBuiltinUniforms();
+
+	loadBuiltinModules();
+	for(int i = 0; i < SH_NUM; i++){
 		VkShaderData *sd = &builtinData[i];
 		sd->id = i;
-		sd->vs = defs[i].vs;
-		sd->fs = defs[i].fs;
-		sd->inputMask = defs[i].in;
 		sd->numTexStages = i >= SH_ENV && i <= SH_ENV_FL_NOAT ? 2 : 1;
 		sd->generic = false;
 		sd->blockSize = 0;
@@ -817,6 +871,13 @@ vkCreateShaders(void)
 	resetRenderState();
 }
 
+// the final pass of PS2 mode, see recordOutput in vkdevice.cpp. The caller destroys them
+VkShaderModule
+vkOutputModule(bool vertex)
+{
+	return vertex ? MOD(spv_output_vs) : MOD(spv_output_fs);
+}
+
 void
 vkDestroyShaders(void)
 {
@@ -824,19 +885,9 @@ vkDestroyShaders(void)
 	for(int i = SH_NUM; i < VK_MAX_SHADERS; i++)
 		if(shaderTable[i])
 			shaderTable[i]->shader->destroy();
-	std::vector<VkShaderModule> mods;
-	for(int i = 0; i < SH_NUM; i++){
-		mods.push_back(builtinData[i].vs);
-		mods.push_back(builtinData[i].fs);
+	destroyBuiltinModules();
+	for(int i = 0; i < SH_NUM; i++)
 		shaderTable[i] = nil;
-	}
-	for(size_t i = 0; i < mods.size(); i++){
-		if(mods[i] == VK_NULL_HANDLE) continue;
-		VkShaderModule m = mods[i];
-		vkDestroyShaderModule(vkGlobals.device, m, nil);
-		for(size_t j = i; j < mods.size(); j++)
-			if(mods[j] == m) mods[j] = VK_NULL_HANDLE;
-	}
 }
 
 /*
@@ -972,6 +1023,7 @@ struct PipeKey
 	uint32 sfail : 4;
 	uint32 szfail : 4;
 	uint32 spass : 4;
+	uint32 noColor : 1;	// only writes depth
 };
 
 static uint64
@@ -1063,7 +1115,7 @@ createPipeline(const PipeKey &k)
 	cba.srcAlphaBlendFactor = blendMap[k.src];
 	cba.dstAlphaBlendFactor = blendMap[k.dst];
 	cba.alphaBlendOp = VK_BLEND_OP_ADD;
-	cba.colorWriteMask = 0xF;
+	cba.colorWriteMask = k.noColor ? 0 : 0xF;
 
 	VkDynamicState dyn[] = {
 		VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR,
@@ -1324,6 +1376,7 @@ static bool uboOffsetsDirty;
 static VkBuffer boundVbuf, boundIbuf;
 static VkDeviceSize boundVoff, boundIoff;
 static uint32 boundStencilRef, boundStencilMask, boundStencilWriteMask;
+bool vkGsMode(void);
 static VkViewport curViewport;
 
 // called when the render pass begins: nothing is bound in a new command buffer
@@ -1360,6 +1413,12 @@ vkSetViewportRect(int x, int y, int w, int h)
 	curViewport.height = -h;
 	curViewport.minDepth = 0.0f;
 	curViewport.maxDepth = 1.0f;
+	if(vkGsMode()){
+		// The GS samples at a pixel's corner, Vulkan at its centre
+		static float t = getenv("RW_VK_PS2_OFS") ? atof(getenv("RW_VK_PS2_OFS")) : 0.5f;
+		curViewport.x += t;
+		curViewport.y += t;
+	}
 	VkCommandBuffer cmd = vkGetDrawCmd();
 	vkCmdSetViewport(cmd, 0, 1, &curViewport);
 	VkRect2D sc;
@@ -1470,11 +1529,9 @@ flushTextures(VkCommandBuffer cmd, int numStages)
 
 static int32 lastDrawLayout = -1;
 
-void
-vkDraw(VkPrimitiveTopology topo, int32 layout, uint32 count, uint32 first, bool indexed)
+static void
+drawPass(VkPrimitiveTopology topo, int32 layout, uint32 count, uint32 first, bool indexed)
 {
-	if(!vkBeginRendering())
-		return;
 	VkCommandBuffer cmd = vkGetDrawCmd();
 	VkShaderData *sh = currentShader->vk;
 
@@ -1490,9 +1547,12 @@ vkDraw(VkPrimitiveTopology topo, int32 layout, uint32 count, uint32 first, bool 
 		k.dst = rwStateCache.destblend;
 	}
 	k.ztest = rwStateCache.ztest ? 1 : 0;
-	k.zwrite = rwStateCache.zwrite ? 1 : 0;
+	k.zwrite = rwStateCache.zwrite && gsTest != GSTEST_FAIL && !gsColorOnly ? 1 : 0;
+	k.noColor = gsDepthOnly;
 	k.cull = rwStateCache.cullmode == CULLBACK ? 1 :
 		rwStateCache.cullmode == CULLFRONT ? 2 : 0;
+	if(vkGsMode() || ps2::haveNativeGeometry)	// the GS can't cull, and PS2 models have faces of both windings
+		k.cull = 0;
 	k.stencil = rwStateCache.stencilenable ? 1 : 0;
 	if(k.stencil){
 		k.sfunc = rwStateCache.stencilfunc;
@@ -1548,6 +1608,38 @@ vkDraw(VkPrimitiveTopology topo, int32 layout, uint32 count, uint32 first, bool 
 
 	rwvkRecordDraw(cmd, nil, VK_NULL_HANDLE, 0, first, count, indexed);
 	lastDrawLayout = layout;
+}
+
+void
+vkDraw(VkPrimitiveTopology topo, int32 layout, uint32 count, uint32 first, bool indexed)
+{
+	if(!vkBeginRendering())
+		return;
+	// On the PS2 pixels that fail the alpha test are still drawn, they only don't write
+	// depth (AFAIL = FB_ONLY). That takes two draws, unless there's nothing to fail or
+	// no depth is written anyway. The game's own (PC) alpha test isn't used,
+	// unless GSALPHATEST is off.
+	gsTest = GSTEST_ALWAYS;
+	if(vkGsMode() && rwStateCache.gsalpha && rwStateCache.alphaTestEnable && rwStateCache.zwrite && !rwStateCache.stencilenable){
+		if(vkFlatDraw){
+			// Text is drawn with its shadow. The split above would put faint pixels of
+			// the shadow over the letters, so do the colours in order, then the depth.
+			gsColorOnly = true;
+			drawPass(topo, layout, count, first, indexed);
+			gsColorOnly = false;
+			gsTest = GSTEST_PASS;
+			gsDepthOnly = true;
+			drawPass(topo, layout, count, first, indexed);
+			gsDepthOnly = false;
+			gsTest = GSTEST_ALWAYS;
+			return;
+		}
+		gsTest = GSTEST_PASS;
+		drawPass(topo, layout, count, first, indexed);
+		gsTest = GSTEST_FAIL;
+	}
+	drawPass(topo, layout, count, first, indexed);
+	gsTest = GSTEST_ALWAYS;
 }
 
 }

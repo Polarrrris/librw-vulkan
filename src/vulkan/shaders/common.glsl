@@ -20,7 +20,7 @@ layout(set = 0, binding = 1, std140) uniform Object
 
 layout(set = 0, binding = 2, std140) uniform Draw
 {
-	vec4 u_alphaRef;
+	vec4 u_alphaRef;	// min, max, 1: no texture (PS2 mode)
 	vec4 u_fogData;
 	vec4 u_fogColor;
 	vec4 u_matColor;

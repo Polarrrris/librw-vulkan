@@ -103,6 +103,16 @@ im2DSetXform(void)
 	}
 }
 
+static bool
+isFlat(void *vertices, int32 numVertices)
+{
+	Im2DVertex *v = (Im2DVertex*)vertices;
+	for(int32 i = 1; i < numVertices; i++)
+		if(v[i].z != v[0].z)
+			return false;
+	return true;
+}
+
 static void
 uploadIm2D(void *vertices, int32 numVertices, void *indices, int32 numIndices)
 {
@@ -128,7 +138,9 @@ im2DRenderPrimitive(PrimitiveType primType, void *vertices, int32 numVertices)
 	else
 		im2dShader->use();
 	im2DSetXform();
+	vkFlatDraw = vkGsMode() && isFlat(vertices, numVertices);
 	vkDraw(primTypeMap[primType], im2dLayout, numVertices, 0, false);
+	vkFlatDraw = false;
 }
 
 void
@@ -144,7 +156,9 @@ im2DRenderIndexedPrimitive(PrimitiveType primType,
 	else
 		im2dShader->use();
 	im2DSetXform();
+	vkFlatDraw = vkGsMode() && isFlat(vertices, numVertices);
 	vkDraw(primTypeMap[primType], im2dLayout, numIndices, 0, true);
+	vkFlatDraw = false;
 }
 
 

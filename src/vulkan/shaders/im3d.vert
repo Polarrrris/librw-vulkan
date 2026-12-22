@@ -21,4 +21,5 @@ main(void)
 	v_tex0 = in_tex0;
 	v_fog = DoFog(gl_Position.w);
 	FIXCLIP();
+	GSOUT();
 }
