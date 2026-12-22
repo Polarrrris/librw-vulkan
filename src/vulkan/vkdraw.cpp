@@ -585,6 +585,9 @@ updateStateUniforms(void)
 		float32 ref[3] = { gsTest == GSTEST_PASS ? 64.0f/128.0f : -1000.0f,
 			gsTest == GSTEST_FAIL ? 64.0f/128.0f : 1000.0f,
 			rwStateCache.texstage[0].raster ? 0.0f : 1.0f };
+		// GSALPHATEST off: the game's own test
+		if(!rwStateCache.gsalpha && rwStateCache.alphaTestEnable && alphaFunc == ALPHAGREATEREQUAL)
+			ref[0] = alphaRef;
 		if(memcmp(ref, uniformDraw.alphaRef, sizeof(ref)) != 0){
 			memcpy(uniformDraw.alphaRef, ref, sizeof(ref));
 			uniformDirty[UB_DRAW] = true;
@@ -1651,9 +1654,10 @@ vkDraw(VkPrimitiveTopology topo, int32 layout, uint32 count, uint32 first, bool 
 		return;
 	// On the PS2 pixels that fail the alpha test are still drawn, they only don't write
 	// depth (AFAIL = FB_ONLY). That takes two draws, unless there's nothing to fail or
-	// no depth is written anyway. The game's own (PC) alpha test isn't used.
+	// no depth is written anyway. The game's own (PC) alpha test isn't used,
+	// unless GSALPHATEST is off.
 	gsTest = GSTEST_ALWAYS;
-	if(vkGsMode() && rwStateCache.alphaTestEnable && rwStateCache.zwrite && !rwStateCache.stencilenable){
+	if(vkGsMode() && rwStateCache.gsalpha && rwStateCache.alphaTestEnable && rwStateCache.zwrite && !rwStateCache.stencilenable){
 		gsTest = GSTEST_PASS;
 		drawPass(topo, layout, count, first, indexed);
 		gsTest = GSTEST_FAIL;

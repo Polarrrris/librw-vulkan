@@ -204,7 +204,7 @@ static bool sceneNearest;	// RW_VK_PS2_FILTER=nearest
 static bool sceneGs;		// the GS's math and alpha test. RW_VK_PS2_GS=0: off
 static bool sceneFlicker;	// blend neighbouring lines like the PS2's video output. RW_VK_PS2_FLICKER=0: off
 static bool sceneNoGs;
-static PS2Options ps2Wanted = { 0, 640, 448, 1 };
+static PS2Options ps2Wanted = { 0, 640, 448, 1, 0, 0, 0.0f };
 static bool ps2Changed;		// ps2Wanted isn't in effect yet
 static bool scene16Bit;		// RW_VK_PS2_16BIT=1: dithered 16 bit frame buffer
 static VkExtent2D sceneExtent;	// of what cameras render to
@@ -875,7 +875,7 @@ makeOutputPass(void)
 	VkAttachmentDescription att = {};
 	att.format = swapFormat;
 	att.samples = VK_SAMPLE_COUNT_1_BIT;
-	att.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+	att.loadOp = ps2Wanted.aspect > 0.0f ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
 	att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
 	att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
 	att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
@@ -1020,6 +1020,8 @@ chooseSceneMode(void)
 	sceneH = std::min(max, std::max(64, ps2Wanted.height));
 	sceneGs = sceneMode && !sceneNoGs;
 	sceneFlicker = !!ps2Wanted.flicker;
+	scene16Bit = !!ps2Wanted.dither16;
+	sceneNearest = !!ps2Wanted.nearest;
 
 	// multisampling: the largest supported count not above what was asked for
 	{
@@ -1040,8 +1042,10 @@ chooseSceneMode(void)
 void
 setPS2Options(const PS2Options *opt)
 {
-	if(opt->enabled == ps2Wanted.enabled && opt->width == ps2Wanted.width &&
-	   opt->height == ps2Wanted.height && opt->flicker == ps2Wanted.flicker)
+	const PS2Options &w = ps2Wanted;
+	if(opt->enabled == w.enabled && opt->width == w.width && opt->height == w.height &&
+	   opt->flicker == w.flicker && opt->dither16 == w.dither16 &&
+	   opt->nearest == w.nearest && opt->aspect == w.aspect)
 		return;
 	ps2Wanted = *opt;
 	ps2Changed = true;
@@ -1553,12 +1557,21 @@ recordOutput(void)
 
 	VkRenderPassBeginInfo rbi = {};
 	rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+	VkClearValue black = {};
+	rbi.clearValueCount = 1;
+	rbi.pClearValues = &black;
 	rbi.renderPass = rpOutput;
 	rbi.framebuffer = framebuffers[curImage];
 	rbi.renderArea.extent = swapExtent;
 	vkCmdBeginRenderPass(cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
-	VkViewport vp = { 0.0f, 0.0f, (float)swapExtent.width, (float)swapExtent.height, 0.0f, 1.0f };
 	VkRect2D sc = { { 0, 0 }, swapExtent };
+	if(ps2Wanted.aspect > 0.0f){
+		sc.extent.width = std::min(swapExtent.width, (uint32)(swapExtent.height*ps2Wanted.aspect + 0.5f));
+		sc.extent.height = std::min(swapExtent.height, (uint32)(swapExtent.width/ps2Wanted.aspect + 0.5f));
+		sc.offset.x = (swapExtent.width - sc.extent.width)/2;
+		sc.offset.y = (swapExtent.height - sc.extent.height)/2;
+	}
+	VkViewport vp = { (float)sc.offset.x, (float)sc.offset.y, (float)sc.extent.width, (float)sc.extent.height, 0.0f, 1.0f };
 	vkCmdSetViewport(cmd, 0, 1, &vp);
 	vkCmdSetScissor(cmd, 0, 1, &sc);
 	vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, outputPipe);
@@ -1981,14 +1994,14 @@ startVulkan(void)
 			ps2Wanted.height = h;
 		}
 		e = envDone ? nil : getenv("RW_VK_PS2_FLICKER");
-		envDone = true;
 		if(e) ps2Wanted.flicker = atoi(e) != 0;
-		e = getenv("RW_VK_PS2_FILTER");
-		sceneNearest = e && strcmp(e, "nearest") == 0;
+		e = envDone ? nil : getenv("RW_VK_PS2_FILTER");
+		if(e) ps2Wanted.nearest = strcmp(e, "nearest") == 0;
+		e = envDone ? nil : getenv("RW_VK_PS2_16BIT");
+		if(e) ps2Wanted.dither16 = atoi(e) != 0;
+		envDone = true;
 		e = getenv("RW_VK_PS2_GS");
 		sceneNoGs = e && atoi(e) == 0;
-		e = getenv("RW_VK_PS2_16BIT");
-		scene16Bit = e && atoi(e) != 0;
 	}
 	chooseSceneMode();
 

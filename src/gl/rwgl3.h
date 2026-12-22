@@ -199,6 +199,9 @@ struct PS2Options
 	bool32 enabled;
 	int32 width, height;	// of the frame buffer, 0: same as the window
 	bool32 flicker;		// blend neighbouring lines like the PS2's video output
+	bool32 dither16;	// dithered 16 bit frame buffer
+	bool32 nearest;		// scale to the window without smoothing
+	float32 aspect;		// shape of the picture in the window, black around it. 0: fill the window
 };
 void setPS2Options(const PS2Options *opt);
 void getPS2Options(PS2Options *opt);
