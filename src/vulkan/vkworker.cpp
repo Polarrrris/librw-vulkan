@@ -1,5 +1,6 @@
 #include "vkworker.h"
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <mutex>
 #include <new>
@@ -7,7 +8,6 @@
 struct RwvkWorker {
     RwvkStream *stream;
     RwvkDispatch target;
-    RwvkPreserveViews preserve;
     RwvkWorkerStats stats = {};
     std::mutex mutex;
     std::condition_variable work, done;
@@ -16,14 +16,13 @@ struct RwvkWorker {
     bool requested = false, stopped = false, failed = false;
 };
 
-RwvkWorker *rwvkStreamWorkerOpen(RwvkStream *stream, const RwvkDispatch *target, RwvkPreserveViews preserve)
+RwvkWorker *rwvkStreamWorkerOpen(RwvkStream *stream, const RwvkDispatch *target)
 {
-    if (!stream || !target || !preserve) return nullptr;
+    if (!stream || !target) return nullptr;
     auto *w = new (std::nothrow) RwvkWorker;
     if (w) {
         w->stream = stream;
         w->target = *target;
-        w->preserve = preserve;
     }
     return w;
 }
@@ -37,7 +36,7 @@ void rwvkWorkerNotify(RwvkWorker *w)
     w->work.notify_one();
 }
 
-bool rwvkWorkerBarrier(RwvkWorker *w, RwvkBarrier request)
+bool rwvkWorkerBarrier(RwvkWorker *w, RwvkBarrier request, void (*idle)())
 {
     if (!w || unsigned(request) > RWVK_STOP) return false;
     std::unique_lock<std::mutex> lock(w->mutex);
@@ -45,7 +44,13 @@ bool rwvkWorkerBarrier(RwvkWorker *w, RwvkBarrier request)
     w->barrier = request;
     w->requested = true;
     w->work.notify_one();
-    w->done.wait(lock, [w] { return !w->requested || w->stopped; });
+    const auto finished = [w] { return !w->requested || w->stopped; };
+    while (idle && !w->done.wait_for(lock, std::chrono::milliseconds(100), finished)) {
+        lock.unlock();
+        idle();
+        lock.lock();
+    }
+    w->done.wait(lock, finished);
     return !w->failed;
 }
 
@@ -63,7 +68,6 @@ bool rwvkWorkerRun(RwvkWorker *w)
         ++w->stats.batches;
         bool ok = rwvkStreamDrain(w->stream, &w->target);
         if (ok && ack && request == RWVK_FLUSH) {
-            w->preserve();
             ok = rwvkStreamReset(w->stream);
             ++w->stats.flushes;
         }

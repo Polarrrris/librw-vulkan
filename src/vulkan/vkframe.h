@@ -39,6 +39,7 @@ RWVK_GPU VkResult rwvkGpuOpen(VkInstance, VkPhysicalDevice, VkDevice, VkQueue, u
                               uint32_t count, RwvkSlot *, RwvkGpu **);
 // On final release only, after the queue and all compilation workers are idle.
 RWVK_GPU void rwvkGpuClose(RwvkGpu *, RwvkGpuStats *);
+RWVK_GPU VkDevice rwvkGpuDevice(const RwvkGpu *);
 RWVK_GPU void rwvkGpuCounters(const RwvkGpu *, RwvkGpuStats *);
 RWVK_GPU VkResult rwvkGpuLayout(RwvkGpu *, VkDescriptorSetLayout *, VkPipelineLayout *);
 // The host selects extent, surface, pacing and mode. Replacement needs an idle device.
@@ -72,6 +73,11 @@ RWVK_GPU void rwvkGpuReleaseImage(RwvkGpu *, VkImage);
 RWVK_GPU VkResult rwvkGpuSampler(RwvkGpu *, uint64_t key, const VkSamplerCreateInfo *, VkSampler *);
 RWVK_GPU VkResult rwvkGpuPostPipeline(RwvkGpu *, VkPipelineCache, VkPipelineLayout, VkFormat,
                                       VkShaderModule, VkShaderModule, VkPipeline *);
+// The swap's pass over the finished frame: the gamma table, optionally after FXAA, or read at
+// 16 bits and dithered. The GPU owns the pipeline.
+enum { RWVK_POST_FXAA = 1, RWVK_POST_SMOOTH = 2, RWVK_POST_VARIANTS = 4 };
+RWVK_GPU VkResult rwvkGpuPresentPipeline(RwvkGpu *, VkPipelineCache, VkPipelineLayout, VkFormat, uint32_t flags,
+                                         VkPipeline *);
 RWVK_GPU bool rwvkGpuPost(RwvkGpu *, RwvkWorld *, VkPipelineLayout, PFN_vkCmdPushDescriptorSetKHR,
                           const VkDescriptorImageInfo *);
 }

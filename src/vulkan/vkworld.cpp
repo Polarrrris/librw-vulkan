@@ -1,6 +1,4 @@
 #include "vkworld.h"
-#include "vktranslate.h"
-#include <chrono>
 #include <cstring>
 #include <map>
 #include <new>
@@ -14,7 +12,6 @@ struct RwvkWorld {
     std::map<std::string, VkShaderModule> stages[2];
     std::map<std::pair<VkShaderModule, VkShaderModule>, uint32_t> programs;
     std::map<std::string, VkPipeline> pipelines;
-    std::map<VkFormat, bool> threeComponents;
 };
 
 RwvkWorld *rwvkWorldOpen(VkPhysicalDevice gpu, VkDevice device)
@@ -57,51 +54,7 @@ VkResult rwvkModule(VkDevice device, const uint32_t *code, size_t bytes, VkShade
     return vkCreateShaderModule(device, &info, nullptr, out);
 }
 
-VkShaderModule rwvkBuildStage(VkDevice device, const char *source, bool vertex, uint64_t key, RwvkShaderCache *cache)
-{
-    if (!device || !source || !*source) return VK_NULL_HANDLE;
-    key ^= 0x7277766b31332d31ULL;
-    struct Result { VkDevice device; VkShaderModule module; uint64_t key; RwvkShaderCache *cache; };
-    Result result = {device, VK_NULL_HANDLE, key, cache};
-    const uint32_t *code = nullptr;
-    size_t bytes = 0;
-    if (cache && cache->load && cache->load(cache->user, key, &code, &bytes) &&
-        rwvkModule(device, code, bytes, &result.module) == VK_SUCCESS) {
-        ++cache->hits;
-        return result.module;
-    }
-    auto receive = [](void *ctx, const uint32_t *words, size_t count) {
-        auto &r = *static_cast<Result *>(ctx);
-        if (count > SIZE_MAX / sizeof(uint32_t)) return false;
-        const size_t size = count * sizeof(uint32_t);
-        if (rwvkModule(r.device, words, size, &r.module) != VK_SUCCESS) return false;
-        if (r.cache && r.cache->store) r.cache->store(r.cache->user, r.key, words, size);
-        return true;
-    };
-    using namespace std::chrono;
-    const auto start = steady_clock::now();
-    const bool ok = rwvkCompile(source, vertex, receive, &result);
-    if (cache) {
-        ++cache->compiles;
-        cache->compileNs += duration_cast<nanoseconds>(steady_clock::now() - start).count();
-    }
-    return ok ? result.module : VK_NULL_HANDLE;
-}
-
 VkDevice rwvkWorldDevice(const RwvkWorld *w) { return w ? w->device : VK_NULL_HANDLE; }
-
-bool rwvkBuildProgram(RwvkWorld *w, const char *vs, const char *fs, uint64_t vk, uint64_t fk,
-                      RwvkShaderCache *cache, RwvkProgram *out)
-{
-    if (!w || !vs || !fs) return false;
-    struct Input { VkDevice device; const char *vs, *fs; uint64_t vk, fk; RwvkShaderCache *cache; };
-    Input input = {w->device, vs, fs, vk, fk, cache};
-    auto build = [](void *context, bool vertex) {
-        const auto &i = *static_cast<Input *>(context);
-        return rwvkBuildStage(i.device, vertex ? i.vs : i.fs, vertex, vertex ? i.vk : i.fk, i.cache);
-    };
-    return rwvkProgram(w, vs, std::strlen(vs), fs, std::strlen(fs), build, &input, out);
-}
 
 bool rwvkProgram(RwvkWorld *w, const char *vs, size_t nv, const char *fs, size_t nf,
                  RwvkCompile compile, void *context, RwvkProgram *out)
@@ -204,73 +157,6 @@ VkPipeline rwvkWorldPipeline(RwvkWorld *w, const void *key, size_t length, VkPip
         ++w->stats.pipelines;
     }
     return candidate;
-}
-
-namespace {
-VkFormat format(RwvkWorld &w, const RwvkAttribute &a, uint32_t &size)
-{
-    // Table rows are deliberately explicit: RGB8 and RGBA8 are not adjacent.
-    static const VkFormat formats[][4] = {
-        {VK_FORMAT_R32_SFLOAT, VK_FORMAT_R32G32_SFLOAT, VK_FORMAT_R32G32B32_SFLOAT, VK_FORMAT_R32G32B32A32_SFLOAT},
-        {VK_FORMAT_R8_SSCALED, VK_FORMAT_R8G8_SSCALED, VK_FORMAT_R8G8B8_SSCALED, VK_FORMAT_R8G8B8A8_SSCALED},
-        {VK_FORMAT_R8_SNORM, VK_FORMAT_R8G8_SNORM, VK_FORMAT_R8G8B8_SNORM, VK_FORMAT_R8G8B8A8_SNORM},
-        {VK_FORMAT_R8_USCALED, VK_FORMAT_R8G8_USCALED, VK_FORMAT_R8G8B8_USCALED, VK_FORMAT_R8G8B8A8_USCALED},
-        {VK_FORMAT_R8_UNORM, VK_FORMAT_R8G8_UNORM, VK_FORMAT_R8G8B8_UNORM, VK_FORMAT_R8G8B8A8_UNORM},
-        {VK_FORMAT_R16_SSCALED, VK_FORMAT_R16G16_SSCALED, VK_FORMAT_R16G16B16_SSCALED, VK_FORMAT_R16G16B16A16_SSCALED},
-        {VK_FORMAT_R16_SNORM, VK_FORMAT_R16G16_SNORM, VK_FORMAT_R16G16B16_SNORM, VK_FORMAT_R16G16B16A16_SNORM},
-        {VK_FORMAT_R16_USCALED, VK_FORMAT_R16G16_USCALED, VK_FORMAT_R16G16B16_USCALED, VK_FORMAT_R16G16B16A16_USCALED},
-        {VK_FORMAT_R16_UNORM, VK_FORMAT_R16G16_UNORM, VK_FORMAT_R16G16B16_UNORM, VK_FORMAT_R16G16B16A16_UNORM}
-    };
-    if (a.type > 4 || a.components == 0 || a.components > 4)
-        return VK_FORMAT_UNDEFINED;
-    size = a.type == 0 ? 4 : a.type <= 2 ? 1 : 2;
-    const auto *row = formats[a.type ? 2 * a.type - 1 + unsigned(a.normalized) : 0];
-    const auto result = row[a.components - 1];
-    if (a.type && a.components == 3) {
-        auto caps = w.threeComponents.emplace(result, false);
-        if (caps.second) {
-            VkFormatProperties props = {};
-            vkGetPhysicalDeviceFormatProperties(w.gpu, result, &props);
-            caps.first->second = (props.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) != 0;
-        }
-        if (!caps.first->second)
-            return row[3];
-    }
-    return result;
-}
-}
-
-bool rwvkWorldInput(RwvkWorld *w, const RwvkInput *in)
-{
-    if (!w || !in || !in->slots || in->slots > 32 || !in->attributes || !in->buffers || !in->offsets ||
-        !in->strides || !in->formats || !in->color || !in->constant || (in->slots < 32 && (in->mask >> in->slots)))
-        return false;
-    static const float defaultValue[] = {0, 0, 0, 1};
-    for (uint32_t i = 0; i < in->slots; ++i) {
-        in->buffers[i] = VK_NULL_HANDLE;
-        in->offsets[i] = 0;
-        in->strides[i] = 0;
-        in->formats[i] = VK_FORMAT_UNDEFINED;
-        if (!(in->mask & (1u << i)))
-            continue;
-        const auto &a = in->attributes[i];
-        uint32_t bytes = 0;
-        const VkFormat f = a.buffer ? format(*w, a, bytes) : VK_FORMAT_UNDEFINED;
-        if (f != VK_FORMAT_UNDEFINED) {
-            if (a.base > UINT64_MAX - a.offset)
-                return false;
-            in->buffers[i] = a.buffer;
-            in->offsets[i] = a.base + a.offset;
-            in->formats[i] = f;
-            in->strides[i] = a.stride ? a.stride : bytes * a.components;
-        } else {
-            if (!in->constant(i == in->colorSlot ? in->color : defaultValue, in->buffers+i, in->offsets+i) ||
-                !in->buffers[i])
-                return false;
-            in->formats[i] = VK_FORMAT_R32G32B32A32_SFLOAT;
-        }
-    }
-    return true;
 }
 
 bool rwvkWorldDescriptors(RwvkWorld *w, VkCommandBuffer cmd, VkPipelineLayout layout,

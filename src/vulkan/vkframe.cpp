@@ -139,6 +139,8 @@ struct RwvkGpu {
     }
 };
 
+VkDevice rwvkGpuDevice(const RwvkGpu *g) { return g ? g->device : VK_NULL_HANDLE; }
+
 void rwvkGpuCounters(const RwvkGpu *g, RwvkGpuStats *stats)
 {
     if (g && stats) *stats = g->stats;
