@@ -223,6 +223,7 @@ struct Scene
 static Scene scenes[2];
 static Scene *scene = &scenes[0];
 static bool ps2Menu;
+static VkPipeline overlayPipe;	// the first scene's outputPipe for drawing to the second
 static VkRenderPass rpOutput;
 static VkPipelineLayout outputLayout;
 static VkSampler outputSampler;
@@ -1554,15 +1555,10 @@ debugDump(void)
 }
 
 // PS2 mode: record the final pass, which draws the scene image to the swapchain image
+// makes what was drawn to the scene readable for its outputPipe
 static void
-recordOutput(void)
+beginSceneRead(VkCommandBuffer cmd)
 {
-	if(!sceneMode || outputDone || !swapAcquired || !swapPassBegun)
-		return;
-	ensureCmd();
-	endPass(true);
-	VkCommandBuffer cmd = frames[curFrame].cmd;
-
 	if(scene->outputSet == VK_NULL_HANDLE){
 		VkDescriptorSetAllocateInfo dai = {};
 		dai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
@@ -1597,6 +1593,18 @@ recordOutput(void)
 	b.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
 	vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
 		VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nil, 0, nil, 1, &b);
+}
+
+static void
+recordOutput(void)
+{
+	if(!sceneMode || outputDone || !swapAcquired || !swapPassBegun)
+		return;
+	ensureCmd();
+	endPass(true);
+	VkCommandBuffer cmd = frames[curFrame].cmd;
+
+	beginSceneRead(cmd);
 
 	VkRenderPassBeginInfo rbi = {};
 	rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
@@ -1616,6 +1624,46 @@ recordOutput(void)
 	vkCmdDraw(cmd, 3, 1, 0, 0);
 	vkCmdEndRenderPass(cmd);
 	outputDone = true;
+}
+
+// The picture goes to the second scene the way it would go to the window, what is drawn
+// after this isn't touched by the video output.
+void
+beginPS2Overlay(void)
+{
+	if(!sceneMode || scene != &scenes[0] || !swapAcquired || !swapPassBegun || outputDone || wantTarget)
+		return;
+	if(!sceneFlicker && !scene16Bit && scenes[0].extent.width == scenes[1].extent.width &&
+	   scenes[0].extent.height == scenes[1].extent.height)
+		return;
+	ensureCmd();
+	endPass(true);
+	VkCommandBuffer cmd = frames[curFrame].cmd;
+	beginSceneRead(cmd);
+
+	Scene *from = scene;
+	scene = &scenes[1];
+	swapPassBegun = false;
+	bool hadRect = haveSwapRect;
+	haveSwapRect = false;
+	vkBeginRendering();
+	VkRect2D sc = { { 0, 0 }, scene->extent };
+	VkViewport vp = { 0.0f, 0.0f, (float)sc.extent.width, (float)sc.extent.height, 0.0f, 1.0f };
+	vkCmdSetViewport(cmd, 0, 1, &vp);
+	vkCmdSetScissor(cmd, 0, 1, &sc);
+	vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, overlayPipe);
+	vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, outputLayout, 0, 1, &from->outputSet, 0, nil);
+	vkCmdDraw(cmd, 3, 1, 0, 0);
+	vkResetDrawState();
+	// the camera's viewport in the new size
+	haveSwapRect = hadRect;
+	Camera *cam = (Camera*)engine->currentCamera;
+	if(cam){
+		swapRect = getFramebufferRect(cam->frameBuffer);
+		haveSwapRect = true;
+	}
+	if(haveSwapRect)
+		vkSetViewportRect(swapRect.x, swapRect.y, swapRect.w, swapRect.h);
 }
 
 static void
@@ -2221,6 +2269,12 @@ createOutput(void)
 		spec.pData = consts[i];
 		VKCHECK(vkCreateGraphicsPipelines(vkGlobals.device, vkGlobals.pipeCache, 1, &pci, nil, &scenes[i].outputPipe));
 	}
+	VkPipelineDepthStencilStateCreateInfo ds = {};
+	ds.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+	pci.pDepthStencilState = &ds;
+	pci.renderPass = vkGlobals.renderPass;
+	spec.pData = consts[0];
+	VKCHECK(vkCreateGraphicsPipelines(vkGlobals.device, vkGlobals.pipeCache, 1, &pci, nil, &overlayPipe));
 	for(int i = 0; i < 2; i++)
 		vkDestroyShaderModule(vkGlobals.device, st[i].module, nil);
 }
@@ -2232,6 +2286,7 @@ destroyOutput(void)
 		return;
 	for(Scene &sc : scenes)
 		vkDestroyPipeline(vkGlobals.device, sc.outputPipe, nil);
+	vkDestroyPipeline(vkGlobals.device, overlayPipe, nil);
 	vkDestroyPipelineLayout(vkGlobals.device, outputLayout, nil);
 	vkDestroySampler(vkGlobals.device, outputSampler, nil);
 	for(Scene &sc : scenes){
