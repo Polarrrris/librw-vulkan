@@ -189,6 +189,26 @@ enum {
 // im2d shader) draws it, u_xform is set like for normal im2d
 void im2DRenderIndexedPrimitiveCustom(PrimitiveType primType, AttribDesc *attribs, int32 numAttribs,
 	void *vertices, int32 numVertices, void *indices, int32 numIndices);
+// PS2 mode (RW_VK_PS2): size of the emulated frame buffer, false if the mode is off.
+// Screen coordinates are still those of the camera raster.
+bool32 ps2FrameSize(int32 *width, int32 *height);
+// Can be changed at any time, takes effect with the next frame.
+// The RW_VK_PS2* environment variables have priority when the engine starts.
+struct PS2Options
+{
+	bool32 enabled;
+	int32 width, height;	// of the frame buffer, 0: same as the window
+	bool32 flicker;		// blend neighbouring lines like the PS2's video output
+	bool32 dither16;	// dithered 16 bit frame buffer
+	bool32 nearest;		// scale to the window without smoothing
+	float32 aspect;		// shape of the picture in the window, black around it. 0: fill the window
+};
+void setPS2Options(const PS2Options *opt);
+void getPS2Options(PS2Options *opt);
+// The next frames are a menu: sharp, as large as the picture in the window
+void setPS2Menu(bool32 menu);
+// The rest of this frame is a sharp overlay (HUD), as large as the picture in the window
+void beginPS2Overlay(void);
 #endif
 void setAttribPointers(AttribDesc *attribDescs, int32 numAttribs);
 void disableAttribPointers(AttribDesc *attribDescs, int32 numAttribs);

@@ -13,6 +13,9 @@ layout(location = 1) out vec2 v_tex0;
 layout(location = 2) out float v_fog;
 layout(location = 3) out vec4 v_envColor;
 layout(location = 4) out vec2 v_tex1;
+#ifdef GS
+layout(location = 7) out vec4 v_envColorP;
+#endif
 
 void
 main(void)
@@ -33,4 +36,8 @@ main(void)
 
 	v_fog = DoFog(gl_Position.w);
 	FIXCLIP();
+	GSOUT();
+#ifdef GS
+	v_envColorP = v_envColor;
+#endif
 }

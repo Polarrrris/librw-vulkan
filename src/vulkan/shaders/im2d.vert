@@ -21,4 +21,5 @@ main(void)
 	v_color = in_color;
 	v_tex0 = in_tex0;
 	FIXCLIP();
+	GSOUT();
 }

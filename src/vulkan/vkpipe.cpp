@@ -360,7 +360,8 @@ drawInst_GSemu(InstanceDataHeader *header, InstanceData *inst)
 void
 drawInst(InstanceDataHeader *header, InstanceData *inst)
 {
-	if(rw::GetRenderState(rw::GSALPHATEST))
+	// in PS2 mode vkDraw does it for everything
+	if(rw::GetRenderState(rw::GSALPHATEST) && !vkGsMode())
 		drawInst_GSemu(header, inst);
 	else
 		drawInst_simple(header, inst);

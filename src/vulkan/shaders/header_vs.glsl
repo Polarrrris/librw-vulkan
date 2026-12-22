@@ -59,3 +59,21 @@ float DoFog(float w)
 // GL clip space has z in [-w,w], Vulkan wants [0,w].
 // Y is flipped with a negative viewport height instead.
 #define FIXCLIP() gl_Position.z = (gl_Position.z + gl_Position.w)*0.5
+
+#ifdef GS
+// The GS interpolates colour and fog linearly on the screen, but only after VU1 has cut
+// the triangle at the edges of the view, where the new vertices get their true values.
+// Here nothing is cut: v_clip.x says how far a vertex lies outside, and the fragment
+// shader goes over to the perspective values with it. It is 0 along an edge that has
+// both ends in view, so neighbouring triangles still meet in the same colour.
+layout(location = 5) out vec4 v_colorP;
+layout(location = 6) out vec2 v_clip;
+float Outside(vec4 p)
+{
+	if(p.w <= 0.0 || p.z < 0.0) return 1.0;
+	return clamp((max(abs(p.x), abs(p.y))/p.w - 1.0)*2.0, 0.0, 1.0);
+}
+#define GSOUT() v_colorP = v_color; v_clip = vec2(Outside(gl_Position), v_fog)
+#else
+#define GSOUT()
+#endif

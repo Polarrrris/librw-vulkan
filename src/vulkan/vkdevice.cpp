@@ -4,6 +4,7 @@
 #include <string.h>
 #include <assert.h>
 #include <vector>
+#include <string>
 
 #include "../rwbase.h"
 #include "../rwerror.h"
@@ -193,6 +194,41 @@ static VmaAllocation msaaAlloc;
 static VkImageView msaaView;
 static bool breakThisFrame, breakLastFrame;
 
+// PS2 mode (RW_VK_PS2=1): the main camera renders to an offscreen image of the PS2's
+// resolution, which a final pass scales to the swapchain. When it's off, scene->extent is
+// swapExtent and cameras render straight to the swapchain.
+static bool sceneMode;
+static bool sceneNative;	// RW_VK_PS2_RES=native: offscreen, but at the window's size
+static uint32 sceneW = 640, sceneH = 448;
+static bool sceneNearest;	// RW_VK_PS2_FILTER=nearest
+static bool sceneGs;		// the GS's math and alpha test. RW_VK_PS2_GS=0: off
+static bool sceneFlicker;	// blend neighbouring lines like the PS2's video output. RW_VK_PS2_FLICKER=0: off
+static bool sceneNoGs;
+static PS2Options ps2Wanted = { 0, 640, 448, 1, 0, 0, 0.0f };
+static bool ps2Changed;		// ps2Wanted isn't in effect yet
+static bool scene16Bit;		// RW_VK_PS2_16BIT=1: dithered 16 bit frame buffer
+// What cameras render to. The first is the game's, the second as large as the picture in the
+// window, for menus (setPS2Menu). They are swapped between frames.
+struct Scene
+{
+	VkExtent2D extent;
+	VkImage image, depth;
+	VmaAllocation alloc, depthAlloc;
+	VkImageView view, depthView;
+	VkFramebuffer fb;
+	VkPipeline outputPipe;
+	VkDescriptorSet outputSet;
+	bool outputSetDirty;
+};
+static Scene scenes[2];
+static Scene *scene = &scenes[0];
+static bool ps2Menu;
+static VkPipeline overlayPipe;	// the first scene's outputPipe for drawing to the second
+static VkRenderPass rpOutput;
+static VkPipelineLayout outputLayout;
+static VkSampler outputSampler;
+static bool outputDone;		// the final pass is recorded: the frame is in the swapchain image
+
 static void
 freeGarbage(Frame *f)
 {
@@ -332,11 +368,16 @@ addRingChunk(Frame *f)
 	f->chunks.push_back(c);
 }
 
+static void changeSceneMode(void);
+
 static void
 beginFrameSlot(void)
 {
 	if(frameActive)
 		return;
+	if(ps2Changed)
+		changeSceneMode();
+	scene = &scenes[sceneMode && ps2Menu];
 	Frame *f = &frames[curFrame];
 	if(f->submitted){
 		VKCHECK(vkWaitForFences(vkGlobals.device, 1, &f->fence, VK_TRUE, UINT64_MAX));
@@ -354,6 +395,7 @@ beginFrameSlot(void)
 	swapAcquired = false;
 	acquireWaited = false;
 	swapPassBegun = false;
+	outputDone = false;
 	passActive = false;
 	passTarget = nil;
 	passDepth = nil;
@@ -620,6 +662,20 @@ vkGetTransferCmd(bool *isMain)
  * Swapchain
  */
 
+// where the picture is in the window
+static VkRect2D
+pictureRect(void)
+{
+	VkRect2D r = { { 0, 0 }, swapExtent };
+	if(ps2Wanted.aspect > 0.0f){
+		r.extent.width = std::min(swapExtent.width, (uint32)(swapExtent.height*ps2Wanted.aspect + 0.5f));
+		r.extent.height = std::min(swapExtent.height, (uint32)(swapExtent.width/ps2Wanted.aspect + 0.5f));
+		r.offset.x = (swapExtent.width - r.extent.width)/2;
+		r.offset.y = (swapExtent.height - r.extent.height)/2;
+	}
+	return r;
+}
+
 static void
 destroySwapchainResources(void)
 {
@@ -628,6 +684,15 @@ destroySwapchainResources(void)
 		vkDestroyImageView(vkGlobals.device, swapViews[i], nil);
 		vkDestroySemaphore(vkGlobals.device, renderSems[i], nil);
 	}
+	for(Scene &sc : scenes)
+		if(sc.view){
+			vkDestroyFramebuffer(vkGlobals.device, sc.fb, nil);
+			vkDestroyImageView(vkGlobals.device, sc.view, nil);
+			vmaDestroyImage(vkGlobals.allocator, sc.image, sc.alloc);
+			vkDestroyImageView(vkGlobals.device, sc.depthView, nil);
+			vmaDestroyImage(vkGlobals.allocator, sc.depth, sc.depthAlloc);
+			sc.view = VK_NULL_HANDLE;
+		}
 	if(depthView){
 		vkDestroyImageView(vkGlobals.device, depthView, nil);
 		vmaDestroyImage(vkGlobals.allocator, depthImage, depthAlloc);
@@ -716,6 +781,9 @@ createSwapchain(void)
 		vkDestroySwapchainKHR(vkGlobals.device, old, nil);
 	haveVsync = wantVsync;
 	swapExtent = ext;
+	scenes[0].extent = scenes[1].extent = sceneMode ? pictureRect().extent : ext;
+	if(sceneMode && !sceneNative)
+		scenes[0].extent = { sceneW, sceneH };
 	lastDrawableW = w;
 	lastDrawableH = h;
 	haveSwapRect = false;
@@ -732,7 +800,7 @@ createSwapchain(void)
 	ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
 	ici.imageType = VK_IMAGE_TYPE_2D;
 	ici.format = depthFormat;
-	ici.extent = { ext.width, ext.height, 1 };
+	ici.extent = { swapExtent.width, swapExtent.height, 1 };
 	ici.mipLevels = 1;
 	ici.arrayLayers = 1;
 	ici.samples = msaaSamples;
@@ -740,14 +808,16 @@ createSwapchain(void)
 	ici.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
 	VmaAllocationCreateInfo aci = {};
 	aci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
-	VKCHECK(vmaCreateImage(vkGlobals.allocator, &ici, &aci, &depthImage, &depthAlloc, nil));
+	if(!sceneMode)
+		VKCHECK(vmaCreateImage(vkGlobals.allocator, &ici, &aci, &depthImage, &depthAlloc, nil));
 	VkImageViewCreateInfo vci = {};
 	vci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
 	vci.image = depthImage;
 	vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
 	vci.format = depthFormat;
 	vci.subresourceRange = { depthAspect(), 0, 1, 0, 1 };
-	VKCHECK(vkCreateImageView(vkGlobals.device, &vci, nil, &depthView));
+	if(!sceneMode)
+		VKCHECK(vkCreateImageView(vkGlobals.device, &vci, nil, &depthView));
 
 	if(msaaSamples != VK_SAMPLE_COUNT_1_BIT){
 		ici.format = swapFormat;
@@ -757,6 +827,40 @@ createSwapchain(void)
 		vci.format = swapFormat;
 		vci.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
 		VKCHECK(vkCreateImageView(vkGlobals.device, &vci, nil, &msaaView));
+	}
+
+	for(int i = 0; i < 2 && sceneMode; i++){
+		Scene *sc = &scenes[i];
+		ici.extent = { sc->extent.width, sc->extent.height, 1 };
+		ici.format = depthFormat;
+		ici.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+		VKCHECK(vmaCreateImage(vkGlobals.allocator, &ici, &aci, &sc->depth, &sc->depthAlloc, nil));
+		vci.image = sc->depth;
+		vci.format = depthFormat;
+		vci.subresourceRange = { depthAspect(), 0, 1, 0, 1 };
+		VKCHECK(vkCreateImageView(vkGlobals.device, &vci, nil, &sc->depthView));
+		ici.format = swapFormat;
+		ici.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+		VKCHECK(vmaCreateImage(vkGlobals.allocator, &ici, &aci, &sc->image, &sc->alloc, nil));
+		vci.image = sc->image;
+		vci.format = swapFormat;
+		vci.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+		VKCHECK(vkCreateImageView(vkGlobals.device, &vci, nil, &sc->view));
+		VkImageView atts[2] = { sc->view, sc->depthView };
+		VkFramebufferCreateInfo fci = {};
+		fci.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+		fci.renderPass = vkGlobals.renderPass;
+		fci.attachmentCount = 2;
+		fci.pAttachments = atts;
+		fci.width = sc->extent.width;
+		fci.height = sc->extent.height;
+		fci.layers = 1;
+		VKCHECK(vkCreateFramebuffer(vkGlobals.device, &fci, nil, &sc->fb));
+		sc->outputSetDirty = true;
+		// framebuffer copies read the scene image
+		VkFormatProperties fp;
+		vkGetPhysicalDeviceFormatProperties(vkGlobals.physDevice, swapFormat, &fp);
+		canCopyFb = !!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT);
 	}
 
 	for(uint32 i = 0; i < numSwapImages; i++){
@@ -772,8 +876,8 @@ createSwapchain(void)
 		}
 		VkFramebufferCreateInfo fci = {};
 		fci.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
-		fci.renderPass = vkGlobals.renderPass;
-		fci.attachmentCount = msaaView ? 3 : 2;
+		fci.renderPass = sceneMode ? rpOutput : vkGlobals.renderPass;
+		fci.attachmentCount = sceneMode ? 1 : msaaView ? 3 : 2;
 		fci.pAttachments = atts;
 		fci.width = ext.width;
 		fci.height = ext.height;
@@ -793,6 +897,50 @@ recreateSwapchain(void)
 {
 	swapchainBroken = true;
 	return createSwapchain();
+}
+
+// layout between passes of the image the main camera renders to
+static VkImageLayout
+mainLayout(void)
+{
+	return sceneMode ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+}
+
+// The final pass of PS2 mode: the scene image drawn to the whole swapchain image
+static VkRenderPass
+makeOutputPass(void)
+{
+	VkAttachmentDescription att = {};
+	att.format = swapFormat;
+	att.samples = VK_SAMPLE_COUNT_1_BIT;
+	att.loadOp = ps2Wanted.aspect > 0.0f ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+	att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+	att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+	att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+	att.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	att.finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+	VkAttachmentReference cref = { 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
+	VkSubpassDescription sub = {};
+	sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+	sub.colorAttachmentCount = 1;
+	sub.pColorAttachments = &cref;
+	VkSubpassDependency dep = {};
+	dep.srcSubpass = VK_SUBPASS_EXTERNAL;
+	dep.dstSubpass = 0;
+	dep.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+	dep.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+	dep.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+	VkRenderPassCreateInfo rpci = {};
+	rpci.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+	rpci.attachmentCount = 1;
+	rpci.pAttachments = &att;
+	rpci.subpassCount = 1;
+	rpci.pSubpasses = &sub;
+	rpci.dependencyCount = 1;
+	rpci.pDependencies = &dep;
+	VkRenderPass rp;
+	VKCHECK(vkCreateRenderPass(vkGlobals.device, &rpci, nil, &rp));
+	return rp;
 }
 
 // Swapchain passes: color (the swapchain image, or the multisample image resolved
@@ -817,8 +965,8 @@ makeRenderPass(bool target, bool load, bool store)
 		att[0].initialLayout = load ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
 		att[0].finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
 	}else{
-		att[0].initialLayout = load ? VK_IMAGE_LAYOUT_PRESENT_SRC_KHR : VK_IMAGE_LAYOUT_UNDEFINED;
-		att[0].finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+		att[0].initialLayout = load ? mainLayout() : VK_IMAGE_LAYOUT_UNDEFINED;
+		att[0].finalLayout = mainLayout();
 	}
 	att[1].format = depthFormat;
 	att[1].samples = samples;
@@ -883,6 +1031,8 @@ createRenderPass(void)
 	rpTarget = makeRenderPass(true, true, true);
 	vkGlobals.targetPass = rpTarget;
 	vkGlobals.samples = msaaSamples;
+	if(sceneMode)
+		rpOutput = makeOutputPass();
 }
 
 static void
@@ -892,12 +1042,98 @@ destroyRenderPasses(void)
 	vkDestroyRenderPass(vkGlobals.device, rpClearStore, nil);
 	vkDestroyRenderPass(vkGlobals.device, rpLoad, nil);
 	vkDestroyRenderPass(vkGlobals.device, rpTarget, nil);
+	if(rpOutput) vkDestroyRenderPass(vkGlobals.device, rpOutput, nil);
+	rpOutput = VK_NULL_HANDLE;
+}
+
+// what follows from ps2Wanted
+static void
+chooseSceneMode(void)
+{
+	ps2Changed = false;
+	sceneMode = !!ps2Wanted.enabled;
+	int32 max = vkGlobals.props.limits.maxImageDimension2D;
+	sceneNative = ps2Wanted.width == 0 || ps2Wanted.height == 0;
+	sceneW = std::min(max, std::max(64, ps2Wanted.width));
+	sceneH = std::min(max, std::max(64, ps2Wanted.height));
+	sceneGs = sceneMode && !sceneNoGs;
+	sceneFlicker = !!ps2Wanted.flicker;
+	scene16Bit = !!ps2Wanted.dither16;
+	sceneNearest = !!ps2Wanted.nearest;
+
+	// multisampling: the largest supported count not above what was asked for
+	{
+		VkSampleCountFlags ok = vkGlobals.props.limits.framebufferColorSampleCounts &
+			vkGlobals.props.limits.framebufferDepthSampleCounts;
+		msaaSamples = VK_SAMPLE_COUNT_1_BIT;
+		for(uint32 c = 2; c <= 16 && c <= wantSamples && !sceneMode; c *= 2)
+			if(ok & c)
+				msaaSamples = (VkSampleCountFlagBits)c;
+	}
+
+	createRenderPass();
+	if(sceneMode)
+		fprintf(stderr, "librw vulkan: PS2 mode, scene %s\n", sceneNative ? "at window size" :
+			(std::to_string(sceneW) + "x" + std::to_string(sceneH)).c_str());
+}
+
+void
+setPS2Options(const PS2Options *opt)
+{
+	const PS2Options &w = ps2Wanted;
+	if(opt->enabled == w.enabled && opt->width == w.width && opt->height == w.height &&
+	   opt->flicker == w.flicker && opt->dither16 == w.dither16 &&
+	   opt->nearest == w.nearest && opt->aspect == w.aspect)
+		return;
+	ps2Wanted = *opt;
+	ps2Changed = true;
+}
+
+void
+setPS2Menu(bool32 menu)
+{
+	ps2Menu = !!menu;
+}
+
+void
+getPS2Options(PS2Options *opt)
+{
+	*opt = ps2Wanted;
+}
+
+static void createOutput(void);
+static void destroyOutput(void);
+
+// Between two frames: rebuild all that depends on the mode
+static void
+changeSceneMode(void)
+{
+	VKCHECK(vkDeviceWaitIdle(vkGlobals.device));
+	destroyOutput();
+	vkDestroyPipelines();
+	destroyRenderPasses();
+	chooseSceneMode();
+	vkReloadShaders();
+	createOutput();
+	// everything is drawn only once this has worked, acquireImage tries again
+	recreateSwapchain();
+	vkPrewarmPipelines(nil);
 }
 
 void vkResetDrawState(void);	// vkdraw.cpp
 void vkSetViewportRect(int x, int y, int w, int h);	// vkdraw.cpp
 
 bool vkRenderingToTarget(void) { return passTarget != nil; }
+bool vkPs2Mode(void) { return sceneMode; }
+bool vkGsMode(void) { return sceneGs; }
+
+bool32
+ps2FrameSize(int32 *width, int32 *height)
+{
+	*width = scene->extent.width;
+	*height = scene->extent.height;
+	return sceneGs;
+}
 
 static bool
 acquireImage(void)
@@ -1106,8 +1342,8 @@ vkBeginRendering(void)
 	rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
 	if(wantTarget == nil){
 		rbi.renderPass = swapPassBegun ? rpLoad : breakLastFrame ? rpClearStore : vkGlobals.renderPass;
-		rbi.framebuffer = framebuffers[curImage];
-		rbi.renderArea.extent = swapExtent;
+		rbi.framebuffer = sceneMode ? scene->fb : framebuffers[curImage];
+		rbi.renderArea.extent = scene->extent;
 		rbi.clearValueCount = msaaView ? 3 : 2;
 		rbi.pClearValues = clear;
 		swapPassBegun = true;
@@ -1135,8 +1371,8 @@ getFramebufferRect(Raster *frameBuffer)
 	Rect r;
 	Raster *fb = frameBuffer->parent;
 	if(fb->type == Raster::CAMERA){
-		r.w = swapExtent.width;
-		r.h = swapExtent.height;
+		r.w = scene->extent.width;
+		r.h = scene->extent.height;
 	}else{
 		r.w = fb->width;
 		r.h = fb->height;
@@ -1149,6 +1385,15 @@ getFramebufferRect(Raster *frameBuffer)
 		r.y = frameBuffer->offsetY;
 		r.w = frameBuffer->width;
 		r.h = frameBuffer->height;
+		if(sceneMode && fb->type == Raster::CAMERA && fb->width > 0 && fb->height > 0){
+			// the game's coordinates are the window's
+			int32 x1 = (r.x + r.w)*(int32)scene->extent.width/fb->width;
+			int32 y1 = (r.y + r.h)*(int32)scene->extent.height/fb->height;
+			r.x = r.x*(int32)scene->extent.width/fb->width;
+			r.y = r.y*(int32)scene->extent.height/fb->height;
+			r.w = x1 - r.x;
+			r.h = y1 - r.y;
+		}
 	}
 	return r;
 }
@@ -1226,8 +1471,8 @@ clearCamera(Camera *cam, RGBA *col, uint32 mode)
 static void
 clearCameraPass(Camera *cam, RGBA *col, uint32 mode)
 {
-	int32 maxW = passTarget ? passTarget->width : swapExtent.width;
-	int32 maxH = passTarget ? passTarget->height : swapExtent.height;
+	int32 maxW = passTarget ? passTarget->width : scene->extent.width;
+	int32 maxH = passTarget ? passTarget->height : scene->extent.height;
 	Rect r = getFramebufferRect(cam->frameBuffer);
 	if(r.x < 0) { r.w += r.x; r.x = 0; }
 	if(r.y < 0) { r.h += r.y; r.y = 0; }
@@ -1268,13 +1513,15 @@ clearCameraPass(Camera *cam, RGBA *col, uint32 mode)
 }
 
 // debugging: RW_VK_DUMP=n,m,... writes the framebuffer of those frames to vkdump-n.ppm
+const char *vkDumpNextFrame;	// or this file, set by a test
+
 static void
 debugDump(void)
 {
 	static const char *spec = getenv("RW_VK_DUMP");
 	static int32 frame;
 	frame++;
-	if(spec == nil)
+	if(spec == nil && vkDumpNextFrame == nil)
 		return;
 	char num[16];
 	snprintf(num, sizeof(num), "%d", frame);
@@ -1286,13 +1533,17 @@ debugDump(void)
 		p = strchr(p, ',');
 		if(p) p++;
 	}
-	if(!want)
+	if(!want && vkDumpNextFrame == nil)
 		return;
+	// in PS2 mode the output pass is done: this is what gets presented
 	int32 w = swapExtent.width, h = swapExtent.height;
 	uint8 *rgb = (uint8*)malloc(w*h*3);
 	vkReadFramebuffer(rgb, w, h);
 	char name[64];
 	snprintf(name, sizeof(name), "vkdump-%d.ppm", frame);
+	if(vkDumpNextFrame)
+		snprintf(name, sizeof(name), "%s", vkDumpNextFrame);
+	vkDumpNextFrame = nil;
 	FILE *f = fopen(name, "wb");
 	if(f){
 		fprintf(f, "P6\n%d %d\n255\n", w, h);
@@ -1303,12 +1554,125 @@ debugDump(void)
 	free(rgb);
 }
 
+// PS2 mode: record the final pass, which draws the scene image to the swapchain image
+// makes what was drawn to the scene readable for its outputPipe
+static void
+beginSceneRead(VkCommandBuffer cmd)
+{
+	if(scene->outputSet == VK_NULL_HANDLE){
+		VkDescriptorSetAllocateInfo dai = {};
+		dai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+		dai.descriptorPool = vkGlobals.descPool;
+		dai.descriptorSetCount = 1;
+		dai.pSetLayouts = &vkGlobals.texSetLayout;
+		VKCHECK(vkAllocateDescriptorSets(vkGlobals.device, &dai, &scene->outputSet));
+		scene->outputSetDirty = true;
+	}
+	if(scene->outputSetDirty){
+		// only after the swapchain was (re)created, when the device was idle
+		VkDescriptorImageInfo ii = { outputSampler, scene->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+		VkWriteDescriptorSet w = {};
+		w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+		w.dstSet = scene->outputSet;
+		w.descriptorCount = 1;
+		w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+		w.pImageInfo = &ii;
+		vkUpdateDescriptorSets(vkGlobals.device, 1, &w, 0, nil);
+		scene->outputSetDirty = false;
+	}
+
+	VkImageMemoryBarrier b = {};
+	b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+	b.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+	b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+	b.oldLayout = mainLayout();
+	b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+	b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	b.image = scene->image;
+	b.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+	vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+		VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nil, 0, nil, 1, &b);
+}
+
+static void
+recordOutput(void)
+{
+	if(!sceneMode || outputDone || !swapAcquired || !swapPassBegun)
+		return;
+	ensureCmd();
+	endPass(true);
+	VkCommandBuffer cmd = frames[curFrame].cmd;
+
+	beginSceneRead(cmd);
+
+	VkRenderPassBeginInfo rbi = {};
+	rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+	VkClearValue black = {};
+	rbi.clearValueCount = 1;
+	rbi.pClearValues = &black;
+	rbi.renderPass = rpOutput;
+	rbi.framebuffer = framebuffers[curImage];
+	rbi.renderArea.extent = swapExtent;
+	vkCmdBeginRenderPass(cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+	VkRect2D sc = pictureRect();
+	VkViewport vp = { (float)sc.offset.x, (float)sc.offset.y, (float)sc.extent.width, (float)sc.extent.height, 0.0f, 1.0f };
+	vkCmdSetViewport(cmd, 0, 1, &vp);
+	vkCmdSetScissor(cmd, 0, 1, &sc);
+	vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, scene->outputPipe);
+	vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, outputLayout, 0, 1, &scene->outputSet, 0, nil);
+	vkCmdDraw(cmd, 3, 1, 0, 0);
+	vkCmdEndRenderPass(cmd);
+	outputDone = true;
+}
+
+// The picture goes to the second scene the way it would go to the window, what is drawn
+// after this isn't touched by the video output.
+void
+beginPS2Overlay(void)
+{
+	if(!sceneMode || scene != &scenes[0] || !swapAcquired || !swapPassBegun || outputDone || wantTarget)
+		return;
+	if(!sceneFlicker && !scene16Bit && scenes[0].extent.width == scenes[1].extent.width &&
+	   scenes[0].extent.height == scenes[1].extent.height)
+		return;
+	ensureCmd();
+	endPass(true);
+	VkCommandBuffer cmd = frames[curFrame].cmd;
+	beginSceneRead(cmd);
+
+	Scene *from = scene;
+	scene = &scenes[1];
+	swapPassBegun = false;
+	bool hadRect = haveSwapRect;
+	haveSwapRect = false;
+	vkBeginRendering();
+	VkRect2D sc = { { 0, 0 }, scene->extent };
+	VkViewport vp = { 0.0f, 0.0f, (float)sc.extent.width, (float)sc.extent.height, 0.0f, 1.0f };
+	vkCmdSetViewport(cmd, 0, 1, &vp);
+	vkCmdSetScissor(cmd, 0, 1, &sc);
+	vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, overlayPipe);
+	vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, outputLayout, 0, 1, &from->outputSet, 0, nil);
+	vkCmdDraw(cmd, 3, 1, 0, 0);
+	vkResetDrawState();
+	// the camera's viewport in the new size
+	haveSwapRect = hadRect;
+	Camera *cam = (Camera*)engine->currentCamera;
+	if(cam){
+		swapRect = getFramebufferRect(cam->frameBuffer);
+		haveSwapRect = true;
+	}
+	if(haveSwapRect)
+		vkSetViewportRect(swapRect.x, swapRect.y, swapRect.w, swapRect.h);
+}
+
 static void
 showRaster(Raster *raster, uint32 flags)
 {
 	wantVsync = !!(flags & Raster::FLIPWAITVSYNCH);
 	if(!frameActive)
 		return;
+	recordOutput();
 	debugDump();
 	submitFrame(true);
 	vkPipelineStateTick();
@@ -1316,6 +1680,18 @@ showRaster(Raster *raster, uint32 flags)
 }
 
 // Swapchain image as transfer source, outside of a render pass. Returns false if there's nothing.
+static VkImage
+readImage(void)
+{
+	return sceneMode && !outputDone ? scene->image : swapImages[curImage];
+}
+
+static VkImageLayout
+readLayout(void)
+{
+	return outputDone ? VK_IMAGE_LAYOUT_PRESENT_SRC_KHR : mainLayout();
+}
+
 static bool
 beginSwapRead(VkCommandBuffer *pcmd)
 {
@@ -1331,11 +1707,11 @@ beginSwapRead(VkCommandBuffer *pcmd)
 	b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
 	b.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
 	b.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-	b.oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+	b.oldLayout = readLayout();
 	b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
 	b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	b.image = swapImages[curImage];
+	b.image = readImage();
 	b.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
 	vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
 		VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nil, 0, nil, 1, &b);
@@ -1351,10 +1727,10 @@ endSwapRead(VkCommandBuffer cmd)
 	b.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
 	b.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
 	b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-	b.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+	b.newLayout = readLayout();
 	b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	b.image = swapImages[curImage];
+	b.image = readImage();
 	b.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
 	vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
 		VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, nil, 0, nil, 1, &b);
@@ -1383,8 +1759,10 @@ rasterRenderFast(Raster *raster, int32 x, int32 y)
 		return 0;
 
 	int32 srcW = src->width, srcH = src->height;
-	if(srcW > (int32)swapExtent.width) srcW = swapExtent.width;
-	if(srcH > (int32)swapExtent.height) srcH = swapExtent.height;
+	// PS2 mode: the game's coordinates are the window's, the copy scales
+	bool scale = scene->extent.width != swapExtent.width || scene->extent.height != swapExtent.height;
+	if(!scale && srcW > (int32)swapExtent.width) srcW = swapExtent.width;
+	if(!scale && srcH > (int32)swapExtent.height) srcH = swapExtent.height;
 	int32 dstW = vr->width, dstH = vr->height;
 	// texture row t holds framebuffer row (from the bottom) t-base
 	int32 base = dstH - srcH - y;
@@ -1417,10 +1795,15 @@ rasterRenderFast(Raster *raster, int32 x, int32 y)
 	blit.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
 	blit.srcOffsets[0] = { c0-x, srcH-(t1-base), 0 };
 	blit.srcOffsets[1] = { c1-x, srcH-(t0-base), 1 };
+	if(scale)
+		for(int i = 0; i < 2; i++){
+			blit.srcOffsets[i].x = blit.srcOffsets[i].x*(int32)scene->extent.width/srcW;
+			blit.srcOffsets[i].y = blit.srcOffsets[i].y*(int32)scene->extent.height/srcH;
+		}
 	blit.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
 	blit.dstOffsets[0] = { c0, t1, 0 };
 	blit.dstOffsets[1] = { c1, t0, 1 };
-	vkCmdBlitImage(cmd, swapImages[curImage], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+	vkCmdBlitImage(cmd, readImage(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
 		vr->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
 
 	b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -1441,10 +1824,12 @@ void
 vkReadFramebuffer(uint8 *rgb, int32 width, int32 height)
 {
 	memset(rgb, 0, width*height*3);
-	if(!canReadFb || !frameActive)
+	bool offscreen = sceneMode && !outputDone;
+	if(!(canReadFb || offscreen) || !frameActive)
 		return;
-	if(width > (int32)swapExtent.width) width = swapExtent.width;
-	if(height > (int32)swapExtent.height) height = swapExtent.height;
+	VkExtent2D ext = offscreen ? scene->extent : swapExtent;
+	if(width > (int32)ext.width) width = ext.width;
+	if(height > (int32)ext.height) height = ext.height;
 	VkCommandBuffer cmd;
 	if(!beginSwapRead(&cmd))
 		return;
@@ -1462,7 +1847,7 @@ vkReadFramebuffer(uint8 *rgb, int32 width, int32 height)
 	VkBufferImageCopy c = {};
 	c.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
 	c.imageExtent = { (uint32)width, (uint32)height, 1 };
-	vkCmdCopyImageToBuffer(cmd, swapImages[curImage], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buf, 1, &c);
+	vkCmdCopyImageToBuffer(cmd, readImage(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buf, 1, &c);
 	endSwapRead(cmd);
 	vkFlushUploadsAndWait();
 	vmaInvalidateAllocation(vkGlobals.allocator, alloc, 0, VK_WHOLE_SIZE);
@@ -1482,8 +1867,8 @@ vkReadFramebuffer(uint8 *rgb, int32 width, int32 height)
 	vmaDestroyBuffer(vkGlobals.allocator, buf, alloc);
 }
 
-int32 vkGetFramebufferWidth(void) { return swapExtent.width; }
-int32 vkGetFramebufferHeight(void) { return swapExtent.height; }
+int32 vkGetFramebufferWidth(void) { return scene->extent.width; }
+int32 vkGetFramebufferHeight(void) { return scene->extent.height; }
 
 /*
  * Device creation
@@ -1680,17 +2065,30 @@ startVulkan(void)
 	}
 	assert(depthFormat != VK_FORMAT_UNDEFINED);
 
-	// multisampling: the largest supported count not above what was asked for
 	{
-		VkSampleCountFlags ok = vkGlobals.props.limits.framebufferColorSampleCounts &
-			vkGlobals.props.limits.framebufferDepthSampleCounts;
-		msaaSamples = VK_SAMPLE_COUNT_1_BIT;
-		for(uint32 c = 2; c <= 16 && c <= wantSamples; c *= 2)
-			if(ok & c)
-				msaaSamples = (VkSampleCountFlagBits)c;
+		// only the first time, the options may have been changed when the engine restarts
+		static bool envDone;
+		const char *e = envDone ? nil : getenv("RW_VK_PS2");
+		if(e) ps2Wanted.enabled = atoi(e) != 0;
+		e = envDone ? nil : getenv("RW_VK_PS2_RES");
+		unsigned w, h;
+		if(e && strcmp(e, "native") == 0)
+			ps2Wanted.width = ps2Wanted.height = 0;
+		else if(e && sscanf(e, "%ux%u", &w, &h) == 2){
+			ps2Wanted.width = w;
+			ps2Wanted.height = h;
+		}
+		e = envDone ? nil : getenv("RW_VK_PS2_FLICKER");
+		if(e) ps2Wanted.flicker = atoi(e) != 0;
+		e = envDone ? nil : getenv("RW_VK_PS2_FILTER");
+		if(e) ps2Wanted.nearest = strcmp(e, "nearest") == 0;
+		e = envDone ? nil : getenv("RW_VK_PS2_16BIT");
+		if(e) ps2Wanted.dither16 = atoi(e) != 0;
+		envDone = true;
+		e = getenv("RW_VK_PS2_GS");
+		sceneNoGs = e && atoi(e) == 0;
 	}
-
-	createRenderPass();
+	chooseSceneMode();
 
 	// frames
 	for(int i = 0; i < VK_NUM_FRAMES; i++){
@@ -1800,6 +2198,104 @@ createLayoutsAndPools(void)
 	vmaFlushAllocation(vkGlobals.allocator, vkGlobals.dummyValloc, 0, VK_WHOLE_SIZE);
 }
 
+VkShaderModule vkOutputModule(bool vertex);	// vkdraw.cpp
+
+static void
+createOutput(void)
+{
+	if(!sceneMode)
+		return;
+	VkSamplerCreateInfo smp = {};
+	smp.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+	smp.magFilter = smp.minFilter = sceneNearest ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
+	smp.addressModeU = smp.addressModeV = smp.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+	VKCHECK(vkCreateSampler(vkGlobals.device, &smp, nil, &outputSampler));
+	VkPipelineLayoutCreateInfo plci = {};
+	plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+	plci.setLayoutCount = 1;
+	plci.pSetLayouts = &vkGlobals.texSetLayout;
+	VKCHECK(vkCreatePipelineLayout(vkGlobals.device, &plci, nil, &outputLayout));
+
+	VkPipelineShaderStageCreateInfo st[2] = {};
+	for(int i = 0; i < 2; i++){
+		st[i].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+		st[i].stage = i ? VK_SHADER_STAGE_FRAGMENT_BIT : VK_SHADER_STAGE_VERTEX_BIT;
+		st[i].module = vkOutputModule(i == 0);
+		st[i].pName = "main";
+	}
+	VkBool32 consts[2][3] = { { sceneFlicker, scene16Bit, sceneNearest }, { 0, 0, 0 } };	// output.frag
+	VkSpecializationMapEntry ents[3] = { { 0, 0, 4 }, { 1, 4, 4 }, { 2, 8, 4 } };
+	VkSpecializationInfo spec = { 3, ents, sizeof(consts[0]), consts[0] };
+	st[1].pSpecializationInfo = &spec;
+	VkPipelineVertexInputStateCreateInfo vi = {};
+	vi.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+	VkPipelineInputAssemblyStateCreateInfo ia = {};
+	ia.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+	ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+	VkPipelineViewportStateCreateInfo vp = {};
+	vp.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+	vp.viewportCount = vp.scissorCount = 1;
+	VkPipelineRasterizationStateCreateInfo rs = {};
+	rs.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+	rs.lineWidth = 1.0f;
+	VkPipelineMultisampleStateCreateInfo ms = {};
+	ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+	ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+	VkPipelineColorBlendAttachmentState cba = {};
+	cba.colorWriteMask = 0xF;
+	VkPipelineColorBlendStateCreateInfo cb = {};
+	cb.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+	cb.attachmentCount = 1;
+	cb.pAttachments = &cba;
+	VkDynamicState dyn[] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+	VkPipelineDynamicStateCreateInfo dy = {};
+	dy.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+	dy.dynamicStateCount = 2;
+	dy.pDynamicStates = dyn;
+	VkGraphicsPipelineCreateInfo pci = {};
+	pci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+	pci.stageCount = 2;
+	pci.pStages = st;
+	pci.pVertexInputState = &vi;
+	pci.pInputAssemblyState = &ia;
+	pci.pViewportState = &vp;
+	pci.pRasterizationState = &rs;
+	pci.pMultisampleState = &ms;
+	pci.pColorBlendState = &cb;
+	pci.pDynamicState = &dy;
+	pci.layout = outputLayout;
+	pci.renderPass = rpOutput;
+	for(int i = 0; i < 2; i++){
+		spec.pData = consts[i];
+		VKCHECK(vkCreateGraphicsPipelines(vkGlobals.device, vkGlobals.pipeCache, 1, &pci, nil, &scenes[i].outputPipe));
+	}
+	VkPipelineDepthStencilStateCreateInfo ds = {};
+	ds.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+	pci.pDepthStencilState = &ds;
+	pci.renderPass = vkGlobals.renderPass;
+	spec.pData = consts[0];
+	VKCHECK(vkCreateGraphicsPipelines(vkGlobals.device, vkGlobals.pipeCache, 1, &pci, nil, &overlayPipe));
+	for(int i = 0; i < 2; i++)
+		vkDestroyShaderModule(vkGlobals.device, st[i].module, nil);
+}
+
+static void
+destroyOutput(void)
+{
+	if(!sceneMode)
+		return;
+	for(Scene &sc : scenes)
+		vkDestroyPipeline(vkGlobals.device, sc.outputPipe, nil);
+	vkDestroyPipeline(vkGlobals.device, overlayPipe, nil);
+	vkDestroyPipelineLayout(vkGlobals.device, outputLayout, nil);
+	vkDestroySampler(vkGlobals.device, outputSampler, nil);
+	for(Scene &sc : scenes){
+		if(sc.outputSet != VK_NULL_HANDLE)
+			vkFreeDescriptorSets(vkGlobals.device, vkGlobals.descPool, 1, &sc.outputSet);
+		sc.outputSet = VK_NULL_HANDLE;
+	}
+}
+
 void vkCreateWhiteTexture(void);	// vkraster.cpp
 void vkDestroyWhiteTexture(void);
 void vkDestroySamplers(void);
@@ -1809,6 +2305,7 @@ initVulkan(void)
 {
 	createLayoutsAndPools();
 	vkCreateShaders();
+	createOutput();
 	vkCreateWhiteTexture();
 	openIm2D();
 	openIm3D();
@@ -1832,6 +2329,7 @@ termVulkan(void)
 	vkDestroyWhiteTexture();
 	for(int i = 0; i < VK_NUM_FRAMES; i++)
 		freeGarbage(&frames[i]);
+	destroyOutput();
 	vkDestroyPipelines();
 	vkDestroyShaders();
 	vkDestroySamplers();

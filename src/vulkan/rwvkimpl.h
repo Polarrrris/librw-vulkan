@@ -138,7 +138,7 @@ struct UniformObject
 
 struct UniformDraw
 {
-	float32 alphaRef[4];
+	float32 alphaRef[4];	// min, max, 1: no texture (PS2 mode)
 	float32 fogData[4];
 	RGBAf fogColor;
 	RGBAf matColor;
@@ -203,6 +203,8 @@ void vkDeferDestroyFramebuffer(VkFramebuffer fb);
 void vkDeferDestroyView(VkImageView view);
 VkCommandBuffer vkGetTransferCmd(bool *isMain);
 bool vkRenderingToTarget(void);
+bool vkPs2Mode(void);
+bool vkGsMode(void);	// PS2 mode with the GS's math and alpha test
 VkRasterData *vkCreateDepthRaster(int32 width, int32 height);
 void vkForgetTarget(VkRasterData *vr);
 void vkReadFramebuffer(uint8 *rgb, int32 width, int32 height);
@@ -231,6 +233,7 @@ void vkDestroyRasterData(Raster *raster);
 
 int32 vkRegisterVertexLayout(AttribDesc *attribs, int32 numAttribs);
 void vkSetVertexBuffers(VkBuffer vbuf, VkDeviceSize voff, VkBuffer ibuf, VkDeviceSize ioff);
+extern bool vkFlatDraw;
 void vkDraw(VkPrimitiveTopology topo, int32 layout, uint32 count, uint32 first, bool indexed);
 
 void setRasterStage(uint32 stage, Raster *raster);
@@ -259,6 +262,7 @@ bool32 rasterFromImage(Raster *raster, Image *image);
 Image *rasterToImage(Raster *raster);
 
 void vkCreateShaders(void);
+void vkReloadShaders(void);
 void vkDestroyShaders(void);
 void vkDestroyPipelines(void);
 
