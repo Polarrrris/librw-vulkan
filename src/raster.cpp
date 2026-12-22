@@ -74,6 +74,8 @@ Raster::create(int32 width, int32 height, int32 depth, int32 format, int32 platf
 	raster->depth = depth;
 	raster->stride = 0;
 	raster->pixels = raster->palette = nil;
+	raster->originalPixels = nil;
+	raster->originalWidth = raster->originalHeight = raster->originalStride = 0;
 	s_plglist.construct(raster);
 
 //	printf("%d %d %d %d\n", raster->type, raster->width, raster->height, raster->depth);
