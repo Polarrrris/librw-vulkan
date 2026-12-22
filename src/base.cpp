@@ -440,7 +440,8 @@ Matrix::scale(const V3d *scale, CombineOp op)
 	scl.right.x = scale->x;
 	scl.up.y = scale->y;
 	scl.at.z = scale->z;
-	scl.flags &= ~IDENTITY;
+	// a scaled matrix is no longer normal
+	scl.flags &= ~(int(IDENTITY) | int(TYPEMASK));
 	switch(op){
 	case COMBINEREPLACE:
 		*this = scl;
@@ -591,7 +592,8 @@ Matrix::invertGeneral(Matrix *dst, const Matrix *src)
 	dst->pos.x = -(src->pos.x*dst->right.x + src->pos.y*dst->up.x + src->pos.z*dst->at.x);
 	dst->pos.y = -(src->pos.x*dst->right.y + src->pos.y*dst->up.y + src->pos.z*dst->at.y);
 	dst->pos.z = -(src->pos.x*dst->right.z + src->pos.y*dst->up.z + src->pos.z*dst->at.z);
-	dst->flags &= ~IDENTITY;
+	// dst may be uninitialized, and a stale type would take the orthonormal path later
+	dst->flags = 0;
 	return dst;
 }
 
