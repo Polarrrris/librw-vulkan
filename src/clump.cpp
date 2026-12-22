@@ -1,6 +1,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 #include <assert.h>
 
 #include "rwbase.h"
@@ -477,10 +478,10 @@ Atomic::destroy(void)
 void
 Atomic::setGeometry(Geometry *geo, uint32 flags)
 {
-	if(this->geometry)
-		this->geometry->destroy();
 	if(geo)
 		geo->addRef();
+	if(this->geometry)
+		this->geometry->destroy();
 	this->geometry = geo;
 	if(flags & SAMEBOUNDINGSPHERE)
 		return;
@@ -500,9 +501,17 @@ Atomic::getWorldBoundingSphere(void)
 	   (this->object.object.privateFlags & WORLDBOUNDDIRTY) == 0)
 		return s;
 	Matrix *ltm = this->getFrame()->getLTM();
-	// TODO: support scaling
 	V3d::transformPoints(&s->center, &this->boundingSphere.center, 1, ltm);
 	s->radius = this->boundingSphere.radius;
+	if((ltm->flags & Matrix::TYPEORTHONORMAL) != Matrix::TYPEORTHONORMAL){
+		// the longest axis scales the sphere
+		float32 x = dot(ltm->right, ltm->right);
+		float32 y = dot(ltm->up, ltm->up);
+		float32 z = dot(ltm->at, ltm->at);
+		if(y > x) x = y;
+		if(z > x) x = z;
+		s->radius *= sqrtf(x);
+	}
 	this->object.object.privateFlags &= ~WORLDBOUNDDIRTY;
 	return s;
 }
