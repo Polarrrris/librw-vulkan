@@ -27,9 +27,14 @@ struct RwvkStream {
     void *bound[3] = {};
     RwvkLifetimeStats life = {};
     bool retired = false;
+    // The block as last written by the producer, and as last read by the consumer.
+    RwvkMeshBlock sent = {};
+    uint32_t sentPalette = 0;
+    struct { RwvkMeshBlock block; float bones[RWVK_MESH_BONE_ROWS][4]; } mesh = {};
 };
+static_assert(offsetof(RwvkMeshBlock, specularPower) == (RWVK_MESH_ROWS - 1)*16, "Mesh uniform rows");
 
-RwvkStream *rwvkStreamOpenV4(uint32_t capacity)
+RwvkStream *rwvkStreamOpenV5(uint32_t capacity)
 {
     // Keep padded record spans and header additions inside uint32_t.
     if (capacity < sizeof(Header) + 8 || capacity > INT32_MAX) return nullptr;
@@ -374,6 +379,112 @@ static bool validScreen(const ScreenHeader &h)
            screenBytes(h) <= INT32_MAX;
 }
 
+// The changed rows of the block, the bone rows and the client arrays follow in this order.
+struct MeshHeader {
+    void *geometry;
+    uint64_t rows;
+    uint32_t primitive, flags, vertices, indices, boneRows;
+    RwvkMeshLayout layout;
+};
+
+static uint64_t meshBytes(const MeshHeader &h)
+{
+    uint64_t rows = h.boneRows, bytes = sizeof(h);
+    for (uint64_t bits = h.rows; bits; bits &= bits - 1) ++rows;
+    if (!h.geometry) bytes += uint64_t(h.vertices)*h.layout.stride + uint64_t(h.indices)*2;
+    return bytes + rows*16;
+}
+
+static bool validMesh(const MeshHeader &h)
+{
+    const uint32_t inputs = h.flags & RWVK_MESH_SKIN ? RWVK_MESH_SKIN_INPUTS : RWVK_MESH_INPUTS;
+    if (h.primitive < 1 || h.primitive > 5 || !rwvkMeshFlagsValid(h.flags) || !h.vertices || !h.layout.stride ||
+        h.layout.stride > 256 || !(h.layout.mask & 1) || h.layout.mask & ~inputs || h.rows >> RWVK_MESH_ROWS ||
+        h.boneRows > RWVK_MESH_BONE_ROWS || h.boneRows % 3) return false;
+    const uint32_t skin = 1u << RWVK_IN_WEIGHTS | 1u << RWVK_IN_BONES;
+    if (h.flags & RWVK_MESH_SKIN && (h.layout.mask & skin) != skin) return false;
+    for (uint32_t i = 0; i < RWVK_IN_COUNT; ++i)
+        if (h.layout.mask & (1u << i) && (!h.layout.inputs[i].format || h.layout.inputs[i].offset >= h.layout.stride))
+            return false;
+    return meshBytes(h) <= INT32_MAX;
+}
+
+static RwvkStreamResult queueMesh(RwvkStream *s, const RwvkMesh &v, RwvkStreamRef *out)
+{
+    if (!s || !v.block || (!v.geometry && (!v.vertices || (v.indices != nullptr) != (v.indexCount != 0))))
+        return RWVK_STREAM_INVALID;
+    const bool palette = v.flags & RWVK_MESH_SKIN && v.paletteSerial != s->sentPalette;
+    MeshHeader head = {v.geometry, 0, v.primitive, v.flags, v.vertexCount, v.indexCount, palette ? v.boneRows : 0,
+                       v.layout};
+    if (palette && (!v.bones || !v.boneRows)) return RWVK_STREAM_INVALID;
+    float changed[RWVK_MESH_ROWS][4];
+    uint32_t n = 0;
+    const auto *next = reinterpret_cast<const unsigned char *>(v.block);
+    const auto *last = reinterpret_cast<const unsigned char *>(&s->sent);
+    for (uint32_t row = 0; row < RWVK_MESH_ROWS; ++row)
+        if (std::memcmp(next + row*16, last + row*16, 16)) {
+            std::memcpy(changed[n++], next + row*16, 16);
+            head.rows |= uint64_t(1) << row;
+        }
+    if (!validMesh(head)) return RWVK_STREAM_INVALID;
+    RwvkStreamPart parts[5];
+    uint32_t count = 0;
+    parts[count++] = {&head, sizeof(head)};
+    if (n) parts[count++] = {changed, n*16};
+    if (head.boneRows) parts[count++] = {v.bones, head.boneRows*16};
+    if (!v.geometry) {
+        parts[count++] = {v.vertices, v.vertexCount*v.layout.stride};
+        if (v.indexCount) parts[count++] = {v.indices, v.indexCount*2};
+    }
+    const auto result = writeRecord(s, RWVK_MESH, parts, count, out);
+    if (result == RWVK_STREAM_OK) {
+        s->sent = *v.block;
+        if (palette) s->sentPalette = v.paletteSerial;
+    }
+    return result;
+}
+
+static bool dispatchMesh(RwvkStream *s, const RwvkDispatch *target, const unsigned char *src, uint32_t bytes)
+{
+    if (!target->mesh || bytes < sizeof(MeshHeader)) return false;
+    const auto h = unpack<MeshHeader>(src);
+    if (!validMesh(h) || meshBytes(h) != bytes) return false;
+    src += sizeof(h);
+    auto *block = reinterpret_cast<unsigned char *>(&s->mesh.block);
+    for (uint32_t row = 0; row < RWVK_MESH_ROWS; ++row)
+        if (h.rows >> row & 1) {
+            std::memcpy(block + row*16, src, 16);
+            src += 16;
+            ++s->stats.meshRows;
+        }
+    if (h.boneRows) {
+        std::memcpy(s->mesh.bones, src, h.boneRows*16);
+        src += h.boneRows*16;
+        ++s->stats.palettes;
+    }
+    RwvkMesh draw = {};
+    draw.primitive = h.primitive;
+    draw.flags = h.flags;
+    draw.vertexCount = h.vertices;
+    draw.indexCount = h.indices;
+    draw.geometry = h.geometry;
+    if (!h.geometry) {
+        draw.vertices = src;
+        // The stride may be odd, so only copy from this pointer.
+        if (h.indices) draw.indices = reinterpret_cast<const uint16_t *>(src + size_t(h.vertices)*h.layout.stride);
+    }
+    draw.layout = h.layout;
+    draw.block = &s->mesh.block;
+    draw.bones = s->mesh.bones[0];
+    draw.boneRows = RWVK_MESH_BONE_ROWS;
+    target->mesh(&draw, (h.rows ? RWVK_MESH_BLOCK_CHANGED : 0) | (h.boneRows ? RWVK_MESH_BONES_CHANGED : 0));
+    ++s->stats.meshes;
+    s->stats.meshBytes += bytes;
+    return true;
+}
+
+struct GeometryHeader { void *handle; uint32_t vertexBytes, indexBytes; };
+
 static uint32_t commandSize(uint32_t kind)
 {
     switch (kind) {
@@ -401,6 +512,10 @@ static uint32_t commandSize(uint32_t kind)
     case RWVK_UPLOAD_VERTEX:
     case RWVK_UPLOAD_INDEX: return sizeof(RwvkUpload);
     case RWVK_SCREEN: return sizeof(RwvkScreen);
+    case RWVK_MESH: return sizeof(RwvkMesh);
+    case RWVK_PREPARE_MESH: return sizeof(uint32_t);
+    case RWVK_GEOMETRY: return sizeof(RwvkGeometry);
+    case RWVK_RELEASE_GEOMETRY: return sizeof(void *);
     case RWVK_STATE: return sizeof(RwvkStateChange);
     case RWVK_BIND_VERTEX:
     case RWVK_BIND_INDEX:
@@ -474,6 +589,16 @@ RwvkStreamResult rwvkStreamEnqueue(RwvkStream *s, RwvkOp op, const void *data, u
                                         {v.indices, v.indexCount*2}};
         return writeRecord(s, op, parts, v.indexCount ? 3 : 2, out);
     }
+    if (op == RWVK_PREPARE_MESH && !rwvkMeshFlagsValid(unpack<uint32_t>(data))) return RWVK_STREAM_INVALID;
+    if (op == RWVK_MESH) return queueMesh(s, unpack<RwvkMesh>(data), out);
+    if (op == RWVK_GEOMETRY) {
+        const auto g = unpack<RwvkGeometry>(data);
+        const GeometryHeader head = {g.handle, g.vertexBytes, g.indexBytes};
+        if (!g.handle || !g.vertices || !g.vertexBytes || (g.indices != nullptr) != (g.indexBytes != 0) ||
+            g.indexBytes & 1 || g.indexBytes > UINT32_MAX - g.vertexBytes) return RWVK_STREAM_INVALID;
+        const RwvkStreamPart parts[] = {{&head, sizeof(head)}, {g.vertices, g.vertexBytes}, {g.indices, g.indexBytes}};
+        return writeRecord(s, op, parts, g.indexBytes ? 3 : 2, out);
+    }
     if (op == RWVK_SHADER) {
         RwvkSelection sel;
         std::memcpy(&sel, data, sizeof(sel));
@@ -483,7 +608,7 @@ RwvkStreamResult rwvkStreamEnqueue(RwvkStream *s, RwvkOp op, const void *data, u
         RwvkStateChange change;
         std::memcpy(&change, data, sizeof(change));
         if (change.key > RWVK_COLOR_MASK) return RWVK_STREAM_INVALID;
-    } else if (op == RWVK_RELEASE_VERTEX || op == RWVK_RELEASE_INDEX) {
+    } else if (op == RWVK_RELEASE_VERTEX || op == RWVK_RELEASE_INDEX || op == RWVK_RELEASE_GEOMETRY) {
         void *handle;
         std::memcpy(&handle, data, sizeof(handle));
         if (!handle) return RWVK_STREAM_INVALID;
@@ -762,6 +887,32 @@ static bool dispatchCommand(RwvkStream *s, const RwvkDispatch *target, const uns
         s->stats.screenBytes += h.bytes;
         break;
     }
+    case RWVK_MESH: return dispatchMesh(s, target, src, h.bytes);
+    case RWVK_PREPARE_MESH: {
+        const auto flags = unpack<uint32_t>(src);
+        if (!target->prepareMesh || !rwvkMeshFlagsValid(flags)) return false;
+        target->prepareMesh(flags);
+        ++s->stats.prepares;
+        break;
+    }
+    case RWVK_GEOMETRY: {
+        if (!target->geometry || h.bytes <= sizeof(GeometryHeader)) return false;
+        const auto v = unpack<GeometryHeader>(src);
+        if (uint64_t(v.vertexBytes) + v.indexBytes + sizeof(v) != h.bytes) return false;
+        src += sizeof(v);
+        const RwvkGeometry g = {v.handle, src, v.indexBytes ? src + v.vertexBytes : nullptr, v.vertexBytes, v.indexBytes};
+        if (!target->geometry(&g)) return false;
+        ++s->stats.geometries;
+        s->stats.uploadBytes += uint64_t(v.vertexBytes) + v.indexBytes;
+        break;
+    }
+    case RWVK_RELEASE_GEOMETRY: {
+        void *handle = unpack<void *>(src);
+        if (!handle || !target->releaseGeometry) return false;
+        target->releaseGeometry(handle);
+        ++s->stats.geometryReleases;
+        break;
+    }
     case RWVK_TEXTURE: {
         if (!target->texture) return false;
         RwvkTextureBinding binding;
@@ -787,7 +938,7 @@ bool rwvkStreamDispatch(RwvkStream *s, RwvkStreamRef ref, const RwvkDispatch *ta
     } else {
         const bool variable = h.kind == RWVK_SHADER || h.kind == RWVK_BUILD || h.kind == RWVK_MIP ||
                               h.kind == RWVK_UPLOAD_VERTEX || h.kind == RWVK_UPLOAD_INDEX ||
-                              h.kind == RWVK_SCREEN;
+                              h.kind == RWVK_SCREEN || h.kind == RWVK_MESH || h.kind == RWVK_GEOMETRY;
         if (!variable && h.bytes != commandSize(h.kind)) return false;
         if (h.kind >= RWVK_BUILD) {
             if (!target->resources || !dispatchResource(s, *target->resources, src, h)) return false;

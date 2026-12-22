@@ -137,7 +137,7 @@ VkResult rwvkWorldStaticBuffer(RwvkWorld *w, const void *data, VkDeviceSize byte
         return VK_ERROR_INITIALIZATION_FAILED;
     *out = VK_NULL_HANDLE;
     if (!w || !data || !bytes || bytes > SIZE_MAX || !reserve ||
-        (usage != VK_BUFFER_USAGE_VERTEX_BUFFER_BIT && usage != VK_BUFFER_USAGE_INDEX_BUFFER_BIT))
+        !usage || (usage & ~VkBufferUsageFlags(VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT)))
         return VK_ERROR_INITIALIZATION_FAILED;
     VkBufferCreateInfo info = {};
     info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
@@ -172,7 +172,7 @@ VkResult rwvkWorldStaticBuffer(RwvkWorld *w, const void *data, VkDeviceSize byte
         ++w->stats.staged;
     }
     w->stats.uploadBytes += bytes;
-    if (usage == VK_BUFFER_USAGE_VERTEX_BUFFER_BIT)
+    if (usage & VK_BUFFER_USAGE_VERTEX_BUFFER_BIT)
         ++w->stats.vertexBuffers;
     else
         ++w->stats.indexBuffers;

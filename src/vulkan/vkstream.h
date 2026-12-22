@@ -2,6 +2,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <vulkan/vulkan_core.h>
+#include "vkmesh.h"
 #include "vkscreen.h"
 
 // One producer, one consumer. The release store publishes each complete record.
@@ -17,6 +18,7 @@ struct RwvkStreamStats {
     uint64_t states, bindings, releases;
     uint64_t vertexUploads, indexUploads, uploadBytes;
     uint64_t screens, screenBytes;
+    uint64_t meshes, meshBytes, meshRows, palettes, prepares, geometries, geometryReleases;
     uint64_t builds, shaderReleases, textureCreates, textureReleases, samplers, mips, borrowedMips, mipBytes;
     uint64_t targetCreates, targetReleases, targetBinds, copies, views, clears, starts, swaps, readbacks;
     uint32_t peak;
@@ -28,6 +30,7 @@ enum RwvkOp : uint32_t {
     RWVK_LAYOUT = 2, RWVK_DRAW, RWVK_INDEXED, RWVK_TEXTURE, RWVK_SHADER, RWVK_STATE,
     RWVK_BIND_VERTEX, RWVK_BIND_INDEX, RWVK_RELEASE_VERTEX, RWVK_RELEASE_INDEX,
     RWVK_UPLOAD_VERTEX, RWVK_UPLOAD_INDEX, RWVK_SCREEN,
+    RWVK_MESH, RWVK_PREPARE_MESH, RWVK_GEOMETRY, RWVK_RELEASE_GEOMETRY,
     RWVK_BUILD, RWVK_DELETE_PROGRAM, RWVK_INIT_TEXTURE, RWVK_DELETE_TEXTURE,
     RWVK_SET_SAMPLER, RWVK_MIP, RWVK_BORROW_MIP, RWVK_COPY_BACK,
     RWVK_CREATE_TARGET, RWVK_DELETE_TARGET, RWVK_SELECT_TARGET, RWVK_VIEWPORT, RWVK_CLEAR,
@@ -133,12 +136,22 @@ struct RwvkDispatch {
     // Independent of the client buffers, layout and selected shader. It uses
     // the state commands and texture slot zero that precede it in the stream.
     void (*screen)(const RwvkScreen *);
+    // As independent as screen, with texture slots zero and one. The block is the stream's
+    // own copy and the whole bone palette follows it in memory. Changed: RwvkMeshChange.
+    void (*mesh)(const RwvkMesh *, uint32_t changed);
+    // Build the variant for these flags ahead of its first draw.
+    void (*prepareMesh)(uint32_t flags);
+    // Replace the handle's arrays, or fail and leave the record unread. A released handle
+    // may still be used by draws of a frame in flight.
+    bool (*geometry)(const RwvkGeometry *);
+    void (*releaseGeometry)(void *handle);
 };
+enum RwvkMeshChange { RWVK_MESH_BLOCK_CHANGED = 1, RWVK_MESH_BONES_CHANGED = 2 };
 #define RWVK_STREAM_API __attribute__((visibility("default")))
 extern "C" {
-// V4 adds the self-contained screen draw and its callback. Reject mixed pairs at link/load.
-RWVK_STREAM_API RwvkStream *rwvkStreamOpenV4(uint32_t capacity);
-static inline RwvkStream *rwvkStreamOpen(uint32_t capacity) { return rwvkStreamOpenV4(capacity); }
+// V5 adds the self-contained mesh draw and its geometry. Reject mixed pairs at link/load.
+RWVK_STREAM_API RwvkStream *rwvkStreamOpenV5(uint32_t capacity);
+static inline RwvkStream *rwvkStreamOpen(uint32_t capacity) { return rwvkStreamOpenV5(capacity); }
 // Consumer-only, also usable on the context thread after the worker joins.
 RWVK_STREAM_API bool rwvkStreamAdopt(RwvkStream *, RwvkOwner, void *object, RwvkDestroy destroy,
                                     void *colour = nullptr, bool built = true);
