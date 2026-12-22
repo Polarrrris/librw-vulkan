@@ -132,7 +132,8 @@ readBMP(const char *filename)
 
 	file.seek(bmp.offset, 0);
 
-	pad = image->width*image->bpp % 4;
+	// rows are padded to 4 bytes; 4 bit pixels are packed in the file only
+	pad = -(image->depth == 4 ? (image->width+1)/2 : image->width*image->bpp) & 3;
 
 	uint8 *px, *line;
 	line = image->pixels + (image->height-1)*image->stride;
@@ -143,7 +144,8 @@ readBMP(const char *filename)
 			case 4:
 				i = file.readU8();;
 				px[x+0] = (i>>4)&0xF;
-				px[x+1] = i&0xF;
+				if(x+1 < image->width)
+					px[x+1] = i&0xF;
 				x++;
 				break;
 
@@ -206,8 +208,8 @@ writeBMP(Image *image, const char *filename)
 
 	int32 pallen = image->depth > 8  ? 0 :
 	               image->depth == 4 ? 16 : 256;
-	int32 stride = image->width*image->depth/8;
 	int32 depth = image->depth == 32 ? 24 : image->depth;
+	int32 stride = image->depth == 4 ? (image->width+1)/2 : image->width*depth/8;
 	stride = stride+3 & ~3;
 
 	// File headers
@@ -272,7 +274,7 @@ writeBMP(Image *image, const char *filename)
 				p += 4;
 			}
 		}
-		n = (p-line) % 4;
+		n = -(image->depth == 4 ? (image->width+1)/2 : image->width*depth/8) & 3;
 		while(n--)
 			file.writeU8(0);
 		line -= image->stride;

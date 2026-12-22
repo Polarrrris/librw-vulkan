@@ -62,25 +62,37 @@ Frame::destroy(void)
 		this->removeChild();
 	if(this->object.privateFlags & Frame::HIERARCHYSYNC)
 		this->inDirtyList.remove();
-	for(Frame *f = this->child; f; f = f->next)
-		f->object.parent = nil;
+	// the children live on as roots of their own
+	while(this->child)
+		this->child->removeChild();
 	rwFree(this);
 	numAllocated--;
+}
+
+static void
+destroyRecurse(Frame *f)
+{
+	Frame *next;
+	for(Frame *child = f->child; child; child = next){
+		next = child->next;
+		destroyRecurse(child);
+	}
+	// whatever is still attached outlives its frame
+	FORLIST(lnk, f->objectList)
+		ObjectWithFrame::fromFrame(lnk)->setFrame(nil);
+	Frame::s_plglist.destruct(f);
+	if(f->object.privateFlags & Frame::HIERARCHYSYNC)
+		f->inDirtyList.remove();
+	rwFree(f);
+	Frame::numAllocated--;
 }
 
 void
 Frame::destroyHierarchy(void)
 {
-	Frame *next;
-	for(Frame *child = this->child; child; child = next){
-		next = child->next;
-		child->destroyHierarchy();
-	}
-	assert(this->objectList.isEmpty());
-	s_plglist.destruct(this);
-	if(this->object.privateFlags & Frame::HIERARCHYSYNC)
-		this->inDirtyList.remove();
-	rwFree(this);
+	if(this->getParent())
+		this->removeChild();
+	destroyRecurse(this);
 }
 
 Frame*
@@ -102,15 +114,13 @@ Frame::addChild(Frame *child, bool32 append)
 		this->child = child;
 	}
 	child->object.parent = this;
-	child->root = this->root;
-	for(c = child->child; c; c = c->next)
-		c->setHierarchyRoot(this);
+	child->setHierarchyRoot(this->root);
 	// If the child was a root, remove from dirty list
 	if(child->object.privateFlags & Frame::HIERARCHYSYNC){
 		child->inDirtyList.remove();
 		child->object.privateFlags &= ~Frame::HIERARCHYSYNC;
 	}
-	this->updateObjects();
+	child->updateObjects();
 	return this;
 }
 
@@ -402,7 +412,7 @@ FrameList_::streamRead(Stream *stream)
 		f->matrix.optimize();
 		// RW always removes identity flag
 		f->matrix.flags &= ~Matrix::IDENTITY;
-		if(buf.parent >= 0)
+		if(buf.parent >= 0 && buf.parent < i)
 			this->frames[buf.parent]->addChild(f, rw::streamAppendFrames);
 	}
 	for(int32 i = 0; i < this->numFrames; i++)

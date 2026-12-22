@@ -75,6 +75,8 @@ textureClose(void *object, int32 offset, int32 size)
 		Texture *tex = LLLinkGetData(lnk, Texture, inGlobalList);
 //		printf("Tex still allocated: %d %s %s\n", tex->refCount, tex->name, tex->mask);
 		assert(tex->dict == nil);
+		// nothing can hold on to it past the engine
+		tex->refCount = 1;
 		tex->destroy();
 	}
 	return object;

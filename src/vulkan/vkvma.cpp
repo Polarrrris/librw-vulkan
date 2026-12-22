@@ -1,5 +1,4 @@
 // Vulkan Memory Allocator implementation
-#ifdef RW_VULKAN
 #include <stdlib.h>
 static void*
 rwvk_aligned_alloc(size_t alignment, size_t size)
@@ -17,4 +16,3 @@ rwvk_aligned_alloc(size_t alignment, size_t size)
 #define VMA_STATIC_VULKAN_FUNCTIONS 1
 #define VMA_DYNAMIC_VULKAN_FUNCTIONS 0
 #include "vk_mem_alloc.h"
-#endif

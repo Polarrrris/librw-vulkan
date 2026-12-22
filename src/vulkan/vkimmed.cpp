@@ -17,6 +17,7 @@
 #ifdef RW_VULKAN
 
 #include "rwvkimpl.h"
+#include "vkborrow.h"
 
 #define PLUGIN_ID 0
 
@@ -35,10 +36,9 @@ static VkPrimitiveTopology primTypeMap[] = {
 	VK_PRIMITIVE_TOPOLOGY_POINT_LIST
 };
 
-void
-openIm2D(void)
+static void
+im2DAttributes(AttribDesc (&a)[3])
 {
-	AttribDesc a[3];
 	memset(a, 0, sizeof(a));
 	a[0].index = ATTRIB_POS;
 	a[0].type = VK_FORMAT_R32G32B32A32_SFLOAT;
@@ -52,6 +52,13 @@ openIm2D(void)
 	a[2].type = VK_FORMAT_R32G32_SFLOAT;
 	a[2].stride = sizeof(Im2DVertex);
 	a[2].offset = offsetof(Im2DVertex, u);
+}
+
+void
+openIm2D(void)
+{
+	AttribDesc a[3];
+	im2DAttributes(a);
 	im2dLayout = vkRegisterVertexLayout(a, 3);
 }
 

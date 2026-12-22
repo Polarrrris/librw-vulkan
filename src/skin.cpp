@@ -161,6 +161,7 @@ readSkin(Stream *stream, int32 len, void *object, int32 offset, int32)
 		stream->read32(&skin->inverseMatrices[i*16], 64);
 	}
 
+	skin->sortWeights(geometry->numVertices);
 	if(oldFormat){
 		skin->findNumWeights(geometry->numVertices);
 		skin->findUsedBones(geometry->numVertices);
@@ -356,7 +357,7 @@ skinClose(void *o, int32, int32)
 {
 	for(uint i = 0; i < nelem(skinGlobals.pipelines); i++)
 		if(skinGlobals.pipelines[i] == skinGlobals.dummypipe)
-			matFXGlobals.pipelines[i] = nil;
+			skinGlobals.pipelines[i] = nil;
 	skinGlobals.dummypipe->destroy();
 	skinGlobals.dummypipe = nil;
 	return o;
@@ -437,6 +438,21 @@ Skin::init(int32 numBones, int32 numUsedBones, int32 numVertices)
 
 //static_assert(sizeof(Skin::RLEcount) == 2, "RLEcount size");
 //static_assert(sizeof(Skin::RLE) == 2, "RLE size");
+
+// Largest first: findNumWeights stops at the first zero, and what is drawn with
+// fewer weights drops the last ones.
+void
+Skin::sortWeights(int32 numVertices)
+{
+	float *w = this->weights;
+	uint8 *ix = this->indices;
+	for(; numVertices > 0; numVertices--, w += 4, ix += 4)
+		for(int32 i = 1; w[0] < 1.0f && i < 4; i++)
+			for(int32 j = i; j > 0 && w[j-1] < w[j]; j--){
+				float32 f = w[j]; w[j] = w[j-1]; w[j-1] = f;
+				uint8 b = ix[j]; ix[j] = ix[j-1]; ix[j-1] = b;
+			}
+}
 
 void
 Skin::findNumWeights(int32 numVertices)

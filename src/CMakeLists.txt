@@ -162,6 +162,16 @@ if(LIBRW_PLATFORM_GL3 AND LIBRW_GL3_VULKAN)
         vulkan/rwvkimpl.h
         vulkan/vkdevice.cpp
         vulkan/vkdraw.cpp
+        vulkan/vkhost.cpp
+        vulkan/vkworld.cpp
+        vulkan/vkmaterial.cpp
+        vulkan/vkframe.cpp
+        vulkan/vkstream.cpp
+        vulkan/vkworker.cpp
+        vulkan/vkpass.cpp
+        vulkan/vkscreen.cpp
+        vulkan/vkmesh.cpp
+        vulkan/vkpost.cpp
         vulkan/vkraster.cpp
         vulkan/vkpipe.cpp
         vulkan/vkimmed.cpp

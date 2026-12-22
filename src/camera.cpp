@@ -274,6 +274,8 @@ worldCameraSync(ObjectWithFrame *obj)
 	camera->originalSync(obj);
 }
 
+void calczShiftScale(Camera *cam);
+
 Camera*
 Camera::create(void)
 {
@@ -293,6 +295,7 @@ Camera::create(void)
 	cam->farPlane = 10.0f;
 	cam->fogPlane = 5.0f;
 	cam->projection = Camera::PERSPECTIVE;
+	calczShiftScale(cam);
 
 	cam->frameBuffer = nil;
 	cam->zBuffer = nil;
@@ -419,6 +422,7 @@ void
 Camera::setProjection(int32 proj)
 {
 	this->projection = proj;
+	calczShiftScale(this);
 	if(this->getFrame())
 		this->getFrame()->updateObjects();
 }

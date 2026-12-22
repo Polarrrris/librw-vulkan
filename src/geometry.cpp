@@ -37,8 +37,8 @@ Geometry::create(int32 numVerts, int32 numTris, uint32 flags)
 	geo->flags = flags & 0xFF00FFFF;
 	geo->numTexCoordSets = (flags & 0xFF0000) >> 16;
 	if(geo->numTexCoordSets == 0)
-		geo->numTexCoordSets = (geo->flags & TEXTURED)  ? 1 :
-		                       (geo->flags & TEXTURED2) ? 2 : 0;
+		geo->numTexCoordSets = (geo->flags & TEXTURED2) ? 2 :
+		                       (geo->flags & TEXTURED)  ? 1 : 0;
 	geo->numTriangles = numTris;
 	geo->numVertices = numVerts;
 
@@ -191,8 +191,12 @@ Geometry::streamRead(Stream *stream)
 		defaultSurfaceProps = reset;
 	if(ret == nil)
 		goto fail;
-	if(s_plglist.streamRead(stream, geo))
+	if(s_plglist.streamRead(stream, geo)){
+		// without a mesh plugin chunk
+		if(geo->meshHeader == nil && !(geo->flags & NATIVE))
+			geo->buildMeshes();
 		return geo;
+	}
 
 fail:
 	geo->destroy();
@@ -905,10 +909,10 @@ Material::destroy(void)
 void
 Material::setTexture(Texture *tex)
 {
-	if(this->texture)
-		this->texture->destroy();
 	if(tex)
 		tex->addRef();
+	if(this->texture)
+		this->texture->destroy();
 	this->texture = tex;
 }
 

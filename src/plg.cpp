@@ -57,7 +57,10 @@ PluginList::construct(void *object)
 void
 PluginList::destruct(void *object)
 {
-	FORLIST(lnk, this->plugins){
+	// Last in, first out: a plugin can rely on those attached before it, as in RW
+	LLLink *prev;
+	for(LLLink *lnk = this->plugins.link.prev; lnk != &this->plugins.link; lnk = prev){
+		prev = lnk->prev;
 		Plugin *p = PLG(lnk);
 		p->destructor(object, p->offset, p->size);
 	}
@@ -83,11 +86,15 @@ PluginList::streamRead(Stream *stream, void *object)
 		if(!readChunkHeaderInfo(stream, &header))
 			return false;
 		length -= 12;
+		if(length < 0 || header.length > (uint32)length)
+			return false;
 		FORLIST(lnk, this->plugins){
 			Plugin *p = PLG(lnk);
 			if(p->id == header.type && p->read){
-				p->read(stream, header.length,
-				        object, p->offset, p->size);
+				// a plugin that can't read its data fails the object, as in RW
+				if(p->read(stream, header.length,
+				           object, p->offset, p->size) == nil)
+					return false;
 				goto cont;
 			}
 		}

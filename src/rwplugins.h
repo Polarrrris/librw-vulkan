@@ -224,6 +224,7 @@ struct Skin
 	bool32 legacyType;	// old skin attached to atomic, needed for always CB
 
 	void init(int32 numBones, int32 numUsedBones, int32 numVertices);
+	void sortWeights(int32 numVertices);
 	void findNumWeights(int32 numVertices);
 	void findUsedBones(int32 numVertices);
 
