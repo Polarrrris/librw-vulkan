@@ -29,4 +29,5 @@ main(void)
 
 	v_fog = DoFog(gl_Position.w);
 	FIXCLIP();
+	GSOUT();
 }

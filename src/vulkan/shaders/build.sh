@@ -26,6 +26,14 @@ gen env_fs            frag matfx_env.frag
 gen env_noat_fs       frag matfx_env.frag -DNO_ALPHATEST
 gen simple_gs_fs     frag simple_gs.frag
 gen env_gs_fs        frag matfx_env_gs.frag
+for v in default skin; do
+	gen ${v}_gs_vs        vert $v.vert -DGS
+	gen ${v}_fl_gs_vs     vert $v.vert -DGS $FL
+done
+gen env_gs_vs         vert matfx_env.vert -DGS
+gen env_fl_gs_vs      vert matfx_env.vert -DGS $FL
+gen im2d_gs_vs        vert im2d.vert -DGS
+gen im3d_gs_vs        vert im3d.vert -DGS
 gen output_vs         vert output.vert
 gen output_fs         frag output.frag
 rm -rf $TMP

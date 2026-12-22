@@ -44,4 +44,5 @@ main(void)
 	// sic: GL3 skin shader uses z here
 	v_fog = DoFog(gl_Position.z);
 	FIXCLIP();
+	GSOUT();
 }

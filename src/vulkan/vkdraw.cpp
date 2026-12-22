@@ -762,15 +762,15 @@ vkCreateShaders(void)
 {
 	vkRegisterBuiltinUniforms();
 
-	VkShaderModule def = MOD(spv_default_vs);
-	VkShaderModule defFL = MOD(spv_default_fl_vs);
-	VkShaderModule skin = MOD(spv_skin_vs);
-	VkShaderModule skinFL = MOD(spv_skin_fl_vs);
-	VkShaderModule env = MOD(spv_env_vs);
-	VkShaderModule envFL = MOD(spv_env_fl_vs);
-	VkShaderModule im2d = MOD(spv_im2d_vs);
-	VkShaderModule im3d = MOD(spv_im3d_vs);
 	bool gs = vkGsMode();
+	VkShaderModule def = gs ? MOD(spv_default_gs_vs) : MOD(spv_default_vs);
+	VkShaderModule defFL = gs ? MOD(spv_default_fl_gs_vs) : MOD(spv_default_fl_vs);
+	VkShaderModule skin = gs ? MOD(spv_skin_gs_vs) : MOD(spv_skin_vs);
+	VkShaderModule skinFL = gs ? MOD(spv_skin_fl_gs_vs) : MOD(spv_skin_fl_vs);
+	VkShaderModule env = gs ? MOD(spv_env_gs_vs) : MOD(spv_env_vs);
+	VkShaderModule envFL = gs ? MOD(spv_env_fl_gs_vs) : MOD(spv_env_fl_vs);
+	VkShaderModule im2d = gs ? MOD(spv_im2d_gs_vs) : MOD(spv_im2d_vs);
+	VkShaderModule im3d = gs ? MOD(spv_im3d_gs_vs) : MOD(spv_im3d_vs);
 	VkShaderModule simple = gs ? MOD(spv_simple_gs_fs) : MOD(spv_simple_fs);
 	VkShaderModule simpleNoAT = gs ? simple : MOD(spv_simple_noat_fs);
 	VkShaderModule envfs = gs ? MOD(spv_env_gs_fs) : MOD(spv_env_fs);
