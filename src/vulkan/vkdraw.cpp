@@ -816,6 +816,13 @@ vkCreateShaders(void)
 	resetRenderState();
 }
 
+// the final pass of PS2 mode, see recordOutput in vkdevice.cpp. The caller destroys them
+VkShaderModule
+vkOutputModule(bool vertex)
+{
+	return vertex ? MOD(spv_output_vs) : MOD(spv_output_fs);
+}
+
 void
 vkDestroyShaders(void)
 {
@@ -1531,6 +1538,8 @@ vkDraw(VkPrimitiveTopology topo, int32 layout, uint32 count, uint32 first, bool 
 	k.zwrite = rwStateCache.zwrite ? 1 : 0;
 	k.cull = rwStateCache.cullmode == CULLBACK ? 1 :
 		rwStateCache.cullmode == CULLFRONT ? 2 : 0;
+	if(vkPs2Mode())	// the GS can't cull, and PS2 models have faces of both windings
+		k.cull = 0;
 	k.stencil = rwStateCache.stencilenable ? 1 : 0;
 	if(k.stencil){
 		k.sfunc = rwStateCache.stencilfunc;

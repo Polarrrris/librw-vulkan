@@ -203,6 +203,7 @@ void vkDeferDestroyFramebuffer(VkFramebuffer fb);
 void vkDeferDestroyView(VkImageView view);
 VkCommandBuffer vkGetTransferCmd(bool *isMain);
 bool vkRenderingToTarget(void);
+bool vkPs2Mode(void);
 VkRasterData *vkCreateDepthRaster(int32 width, int32 height);
 void vkForgetTarget(VkRasterData *vr);
 void vkReadFramebuffer(uint8 *rgb, int32 width, int32 height);

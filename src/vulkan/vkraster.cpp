@@ -23,6 +23,7 @@ namespace rw {
 namespace gl3 {
 
 int32 nativeRasterOffset;
+int32 vkLosslessTextures;	// > 0: textures written now must not be transcoded to ASTC
 
 // Everything is stored as RGBA8, like the GL3 backend does on GLES.
 // Locked level data is 4 bytes per pixel.
@@ -706,7 +707,7 @@ rasterUnlock(Raster *raster, int32 level)
 				natras->isCompressed ? getLevelSize(raster, level) : 0);
 			if(level == 0 && natras->autogenMipmap && !natras->isCompressed)
 				generateMipmaps(vr);
-			if(raster->type == Raster::TEXTURE && !natras->isCompressed && vkAstcActive())
+			if(raster->type == Raster::TEXTURE && !natras->isCompressed && vkAstcActive() && vkLosslessTextures == 0)
 				vkAstcLevelWritten(vr, level, raster->pixels, raster->width, raster->height,
 					natras->autogenMipmap);
 		}

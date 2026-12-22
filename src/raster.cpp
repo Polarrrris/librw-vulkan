@@ -18,6 +18,10 @@
 
 #define PLUGIN_ID 0
 
+#ifdef RW_VULKAN
+namespace rw { namespace gl3 { extern int32 vkLosslessTextures; } }	// vkraster.cpp
+#endif
+
 namespace rw {
 
 int32 Raster::numAllocated;
@@ -537,6 +541,11 @@ Raster::convertTexToCurrentPlatform(rw::Raster *ras)
 	Raster::imageFindRasterFormat(img, Raster::TEXTURE, &width, &height, &depth, &format);
 	format |= ras->format & (Raster::MIPMAP | Raster::AUTOMIPMAP);
 	Raster *newras = Raster::create(width, height, depth, format);
+#ifdef RW_VULKAN
+	// lossy ASTC would smear textures of 16 or 256 colours
+	bool lossless = ras->platform == PLATFORM_PS2;
+	if(lossless) gl3::vkLosslessTextures++;
+#endif
 	newras->setFromImage(img);
 	img->destroy();
 	int numLevels = ras->getNumLevels();
@@ -550,6 +559,9 @@ Raster::convertTexToCurrentPlatform(rw::Raster *ras)
 		newras->unlock(i);
 		ras->unlock(i);
 	}
+#ifdef RW_VULKAN
+	if(lossless) gl3::vkLosslessTextures--;
+#endif
 	ras->destroy();
 	ras = newras;
 	return ras;

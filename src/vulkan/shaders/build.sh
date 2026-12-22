@@ -24,5 +24,7 @@ gen simple_fs         frag simple.frag
 gen simple_noat_fs    frag simple.frag -DNO_ALPHATEST
 gen env_fs            frag matfx_env.frag
 gen env_noat_fs       frag matfx_env.frag -DNO_ALPHATEST
+gen output_vs         vert output.vert
+gen output_fs         frag output.frag
 rm -rf $TMP
 echo "wrote $OUT"
