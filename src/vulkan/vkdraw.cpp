@@ -18,6 +18,7 @@
 #ifdef RW_VULKAN
 
 #include "rwvkimpl.h"
+#include "vkborrow.h"
 
 #define PLUGIN_ID 0
 
@@ -987,16 +988,6 @@ createPipeline(const PipeKey &k)
 	VkShaderData *sh = vkGetShaderData(k.shader);
 	VertexLayout &vl = vertexLayouts[k.layout];
 
-	VkPipelineShaderStageCreateInfo stages[2] = {};
-	stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-	stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
-	stages[0].module = sh->vs;
-	stages[0].pName = "main";
-	stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-	stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-	stages[1].module = sh->fs;
-	stages[1].pName = "main";
-
 	// binding 0: the vertex data, binding 1: GL default attribute value
 	VkVertexInputBindingDescription bind[2];
 	bind[0].binding = 0;
@@ -1040,15 +1031,6 @@ createPipeline(const PipeKey &k)
 	vi.vertexAttributeDescriptionCount = numAttr;
 	vi.pVertexAttributeDescriptions = attr;
 
-	VkPipelineInputAssemblyStateCreateInfo ia = {};
-	ia.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
-	ia.topology = (VkPrimitiveTopology)k.topology;
-
-	VkPipelineViewportStateCreateInfo vp = {};
-	vp.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
-	vp.viewportCount = 1;
-	vp.scissorCount = 1;
-
 	VkPipelineRasterizationStateCreateInfo rs = {};
 	rs.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
 	rs.polygonMode = VK_POLYGON_MODE_FILL;
@@ -1057,10 +1039,6 @@ createPipeline(const PipeKey &k)
 	// with the negative viewport height this matches GL
 	rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
 	rs.lineWidth = 1.0f;
-
-	VkPipelineMultisampleStateCreateInfo ms = {};
-	ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
-	ms.rasterizationSamples = k.rt ? VK_SAMPLE_COUNT_1_BIT : vkGlobals.samples;
 
 	VkPipelineDepthStencilStateCreateInfo ds = {};
 	ds.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
@@ -1086,10 +1064,6 @@ createPipeline(const PipeKey &k)
 	cba.dstAlphaBlendFactor = blendMap[k.dst];
 	cba.alphaBlendOp = VK_BLEND_OP_ADD;
 	cba.colorWriteMask = 0xF;
-	VkPipelineColorBlendStateCreateInfo cb = {};
-	cb.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
-	cb.attachmentCount = 1;
-	cb.pAttachments = &cba;
 
 	VkDynamicState dyn[] = {
 		VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR,
@@ -1101,24 +1075,57 @@ createPipeline(const PipeKey &k)
 	dy.dynamicStateCount = 5;
 	dy.pDynamicStates = dyn;
 
+	RwvkPipeline state = {vkGlobals.pipeLayout, k.rt ? vkGlobals.targetPass : vkGlobals.renderPass,
+	                      nil, sh->vs, sh->fs, (VkPrimitiveTopology)k.topology,
+	                      k.rt ? VK_SAMPLE_COUNT_1_BIT : vkGlobals.samples, &vi, &rs, &ds, &cba, &dy};
+	VkPipeline p;
+	VKCHECK(rwvkCreatePipeline(vkGlobals.device, vkGlobals.pipeCache, &state, &p));
+	return p;
+}
+
+// No global renderer state: the host may also compile on its warm-up thread.
+extern "C" VkResult
+rwvkCreatePipeline(VkDevice device, VkPipelineCache cache, const RwvkPipeline *state, VkPipeline *pipeline)
+{
+	VkPipelineShaderStageCreateInfo stages[2] = {};
+	stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+	stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+	stages[0].module = state->vertex;
+	stages[0].pName = "main";
+	stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+	stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+	stages[1].module = state->fragment;
+	stages[1].pName = "main";
+	VkPipelineInputAssemblyStateCreateInfo ia = {};
+	ia.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+	ia.topology = state->topology;
+	VkPipelineViewportStateCreateInfo vp = {};
+	vp.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+	vp.viewportCount = 1;
+	vp.scissorCount = 1;
+	VkPipelineMultisampleStateCreateInfo ms = {};
+	ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+	ms.rasterizationSamples = state->samples;
+	VkPipelineColorBlendStateCreateInfo cb = {};
+	cb.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+	cb.attachmentCount = 1;
+	cb.pAttachments = state->color;
 	VkGraphicsPipelineCreateInfo pci = {};
 	pci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+	pci.pNext = state->next;
 	pci.stageCount = 2;
 	pci.pStages = stages;
-	pci.pVertexInputState = &vi;
+	pci.pVertexInputState = state->input;
 	pci.pInputAssemblyState = &ia;
 	pci.pViewportState = &vp;
-	pci.pRasterizationState = &rs;
+	pci.pRasterizationState = state->raster;
 	pci.pMultisampleState = &ms;
-	pci.pDepthStencilState = &ds;
+	pci.pDepthStencilState = state->depth;
 	pci.pColorBlendState = &cb;
-	pci.pDynamicState = &dy;
-	pci.layout = vkGlobals.pipeLayout;
-	pci.renderPass = k.rt ? vkGlobals.targetPass : vkGlobals.renderPass;
-	pci.subpass = 0;
-	VkPipeline p;
-	VKCHECK(vkCreateGraphicsPipelines(vkGlobals.device, vkGlobals.pipeCache, 1, &pci, nil, &p));
-	return p;
+	pci.pDynamicState = state->dynamic;
+	pci.layout = state->layout;
+	pci.renderPass = state->pass;
+	return vkCreateGraphicsPipelines(device, cache, 1, &pci, nil, pipeline);
 }
 
 /*
@@ -1584,11 +1591,35 @@ vkDraw(VkPrimitiveTopology topo, int32 layout, uint32 count, uint32 first, bool 
 	}
 	flushTextures(cmd, sh->numTexStages);
 
-	if(indexed)
-		vkCmdDrawIndexed(cmd, count, 1, first, 0, 0);
-	else
-		vkCmdDraw(cmd, count, 1, first, 0);
+	rwvkRecordDraw(cmd, nil, VK_NULL_HANDLE, 0, first, count, indexed);
 	lastDrawLayout = layout;
+}
+
+// Native vkDraw uses vkSetVertexBuffers' cached bindings. External render
+// scopes supply a sparse set of streams; batch contiguous slots in one bind.
+extern "C" void
+rwvkRecordDraw(VkCommandBuffer cmd, const RwvkStreams *streams, VkBuffer indices,
+               VkDeviceSize offset, uint32 first, uint32 count, bool indexed)
+{
+	if(streams){
+		uint32 i = 0;
+		while(i < streams->slots){
+			if(!streams->buffers[i]){
+				++i;
+				continue;
+			}
+			uint32 start = i++;
+			while(i < streams->slots && streams->buffers[i])
+				++i;
+			vkCmdBindVertexBuffers(cmd, start, i-start, streams->buffers+start, streams->offsets+start);
+		}
+	}
+	if(indexed){
+		if(indices)
+			vkCmdBindIndexBuffer(cmd, indices, offset, VK_INDEX_TYPE_UINT16);
+		vkCmdDrawIndexed(cmd, count, 1, first, 0, 0);
+	}else
+		vkCmdDraw(cmd, count, 1, first, 0);
 }
 
 }
