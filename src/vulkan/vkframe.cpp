@@ -232,19 +232,20 @@ VkResult rwvkGpuOpen(VkInstance instance, VkPhysicalDevice physical, VkDevice de
     return VK_SUCCESS;
 }
 
-VkResult rwvkGpuLayout(RwvkGpu *g, VkDescriptorSetLayout *set, VkPipelineLayout *layout)
+VkResult rwvkGpuLayout(RwvkGpu *g, VkDescriptorSetLayout *set, VkPipelineLayout *layout, bool push)
 {
     if (!g || !set || !layout || g->layout) return VK_ERROR_INITIALIZATION_FAILED;
     VkDescriptorSetLayoutBinding bindings[4] = {};
     for (unsigned i = 0; i < 4; ++i) {
         bindings[i].binding = i;
         bindings[i].descriptorCount = 1;
-        bindings[i].descriptorType = i ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        bindings[i].descriptorType = i ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+                                   : push ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
         bindings[i].stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
     }
     VkDescriptorSetLayoutCreateInfo si = {};
     si.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-    si.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
+    si.flags = push ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR : 0;
     si.bindingCount = 4;
     si.pBindings = bindings;
     VkDescriptorSetLayout s;

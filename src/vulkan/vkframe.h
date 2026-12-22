@@ -41,7 +41,8 @@ RWVK_GPU VkResult rwvkGpuOpen(VkInstance, VkPhysicalDevice, VkDevice, VkQueue, u
 RWVK_GPU void rwvkGpuClose(RwvkGpu *, RwvkGpuStats *);
 RWVK_GPU VkDevice rwvkGpuDevice(const RwvkGpu *);
 RWVK_GPU void rwvkGpuCounters(const RwvkGpu *, RwvkGpuStats *);
-RWVK_GPU VkResult rwvkGpuLayout(RwvkGpu *, VkDescriptorSetLayout *, VkPipelineLayout *);
+RWVK_GPU VkResult rwvkGpuLayout(RwvkGpu *, VkDescriptorSetLayout *, VkPipelineLayout *,
+                                bool push = true); // Else rwvkWorldSets is to follow.
 // The host selects extent, surface, pacing and mode. Replacement needs an idle device.
 RWVK_GPU VkResult rwvkGpuDisplay(RwvkGpu *, const VkSwapchainCreateInfoKHR *, RwvkDisplay *);
 RWVK_GPU VkResult rwvkGpuAcquire(RwvkGpu *, uint32_t *image);

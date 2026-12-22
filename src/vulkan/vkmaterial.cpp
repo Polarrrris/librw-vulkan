@@ -58,10 +58,10 @@ void block(uint32_t format, const uint8_t *src, uint8_t *dst, size_t stride)
 }
 }
 
-bool rwvkMaterial(VkPhysicalDevice gpu, uint32_t f, bool bc, RwvkMaterial *out)
+bool rwvkMaterial(VkPhysicalDevice gpu, uint32_t f, bool bc, bool astc, RwvkMaterial *out)
 {
     if (!gpu || f >= 11 || !out) return false;
-    *out = {formats[f], {}, f == 1};
+    *out = {formats[f], {}, f == 1 ? uint32_t(RWVK_EXPAND) : uint32_t(RWVK_AS_IS)};
     if (f == 5 || f == 6) {
         out->swizzle = {VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_R,
                         f == 5 ? VK_COMPONENT_SWIZZLE_ONE : VK_COMPONENT_SWIZZLE_G};
@@ -70,7 +70,14 @@ bool rwvkMaterial(VkPhysicalDevice gpu, uint32_t f, bool bc, RwvkMaterial *out)
         if (f < 7 || bc) vkGetPhysicalDeviceFormatProperties(gpu, formats[f], &props);
         if (!(props.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT)) {
             out->format = VK_FORMAT_R8G8B8A8_UNORM;
-            out->expand = true;
+            out->convert = RWVK_EXPAND;
+            if (f >= 7 && astc) {
+                vkGetPhysicalDeviceFormatProperties(gpu, VK_FORMAT_ASTC_4x4_UNORM_BLOCK, &props);
+                if (props.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) {
+                    out->format = VK_FORMAT_ASTC_4x4_UNORM_BLOCK;
+                    out->convert = RWVK_ASTC;
+                }
+            }
         }
     }
     return true;
@@ -82,13 +89,15 @@ static size_t sourceBytes(uint32_t f, uint32_t w, uint32_t h)
     return size_t((w + 3ull) / 4) * ((h + 3ull) / 4) * (f < 9 ? 8 : 16);
 }
 
-VkResult rwvkStageMip(RwvkGpu *gpu, uint32_t f, VkExtent2D base, uint32_t level, bool expand,
+VkResult rwvkStageMip(RwvkGpu *gpu, uint32_t f, VkExtent2D base, uint32_t level, uint32_t convert,
                       const void *src, size_t bytes, RwvkSlice *slice, VkBufferImageCopy *copy)
 {
     if (!gpu || !base.width || !base.height || level >= 32 || !(std::max(base.width, base.height) >> level) ||
-        f >= 11 || !src || !slice || !copy || (expand && (f == 0 || f == 5 || f == 6)))
+        f >= 11 || !src || !slice || !copy || convert > RWVK_ASTC || (convert == RWVK_ASTC && f < 7) ||
+        (convert && (f == 0 || f == 5 || f == 6)))
         return VK_ERROR_INITIALIZATION_FAILED;
     const auto w = std::max(1u, base.width >> level), h = std::max(1u, base.height >> level);
+    const bool expand = convert == RWVK_EXPAND;
     // A decoded edge block still occupies four rows and columns in the ring.
     // The image copy covers only the actual extent of this level.
     const bool blocks = expand && f >= 7;
@@ -97,11 +106,13 @@ VkResult rwvkStageMip(RwvkGpu *gpu, uint32_t f, VkExtent2D base, uint32_t level,
     const auto rows = blocks ? (h + 3u) & ~3u : h;
     if (uint64_t(stride) * rows > SIZE_MAX / 4 || bytes != sourceBytes(f, stride, rows))
         return VK_ERROR_INITIALIZATION_FAILED;
-    const size_t size = expand ? size_t(stride) * rows * 4 : bytes;
+    const size_t size = expand ? size_t(stride) * rows * 4
+                      : convert == RWVK_ASTC ? size_t((w + 3ull) / 4) * ((h + 3ull) / 4) * 16 : bytes;
     RwvkSlice dst = {};
     const VkResult result = rwvkGpuSlice(gpu, size, 16, &dst);
     if (result != VK_SUCCESS) return result;
-    if (!rwvkPixels(f, stride, rows, expand, src, bytes, dst.mapped, size)) return VK_ERROR_INITIALIZATION_FAILED;
+    if (!(convert == RWVK_ASTC ? rwvkAstc(f, w, h, src, bytes, dst.mapped, size)
+                               : rwvkPixels(f, stride, rows, expand, src, bytes, dst.mapped, size))) return VK_ERROR_INITIALIZATION_FAILED;
     *slice = dst;
     *copy = {};
     copy->bufferOffset = dst.offset;

@@ -47,6 +47,10 @@ RWVK_WORLD VkResult rwvkWorldStaticBuffer(RwvkWorld *world, const void *data, Vk
                                          void *context, VkBuffer *out);
 // With a valid world a new candidate transfers ownership, even on key rejection.
 RWVK_WORLD VkPipeline rwvkWorldPipeline(RwvkWorld *world, const void *key, size_t length, VkPipeline candidate);
+// Without VK_KHR_push_descriptor: sets of this layout (rwvkGpuLayout's), a pool of them a frame.
+// rwvkWorldFrame once the frame's last use is over. The null push below then takes them.
+RWVK_WORLD void rwvkWorldSets(RwvkWorld *, VkDescriptorSetLayout, uint32_t frames);
+RWVK_WORLD void rwvkWorldFrame(RwvkWorld *, uint32_t frame);
 RWVK_WORLD bool rwvkWorldDescriptors(RwvkWorld *world, VkCommandBuffer cmd, VkPipelineLayout layout,
                                      PFN_vkCmdPushDescriptorSetKHR push, const VkDescriptorBufferInfo *uniform,
                                      const VkDescriptorImageInfo *images, uint32_t mask);

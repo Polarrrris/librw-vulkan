@@ -4,6 +4,18 @@
 #include <new>
 #include <string>
 #include <utility>
+#include <vector>
+
+namespace {
+// The descriptor sets of one frame, for a device without push descriptors. One a combination of
+// textures: the uniforms move by the dynamic offset.
+struct Sets {
+    std::vector<VkDescriptorPool> pools;
+    size_t pool = 0; // The one in use; those before it are full.
+    std::map<std::string, VkDescriptorSet> made;
+};
+const uint32_t poolSets = 256;
+}
 
 struct RwvkWorld {
     VkPhysicalDevice gpu;
@@ -12,6 +24,10 @@ struct RwvkWorld {
     std::map<std::string, VkShaderModule> stages[2];
     std::map<std::pair<VkShaderModule, VkShaderModule>, uint32_t> programs;
     std::map<std::string, VkPipeline> pipelines;
+    VkDescriptorSetLayout setLayout;
+    std::vector<Sets> frames;
+    uint32_t frame;
+    VkDescriptorBufferInfo uniform; // The last one, for a pass that has none.
 };
 
 RwvkWorld *rwvkWorldOpen(VkPhysicalDevice gpu, VkDevice device)
@@ -30,6 +46,9 @@ void rwvkWorldClose(RwvkWorld *w, RwvkWorldStats *stats)
 {
     if (!w)
         return;
+    for (const auto &f : w->frames)
+        for (auto pool : f.pools)
+            vkDestroyDescriptorPool(w->device, pool, nullptr);
     for (const auto &p : w->pipelines)
         vkDestroyPipeline(w->device, p.second, nullptr);
     for (const auto &stage : w->stages)
@@ -159,12 +178,107 @@ VkPipeline rwvkWorldPipeline(RwvkWorld *w, const void *key, size_t length, VkPip
     return candidate;
 }
 
+void rwvkWorldSets(RwvkWorld *w, VkDescriptorSetLayout layout, uint32_t frames)
+{
+    if (!w || !layout || !frames)
+        return;
+    w->setLayout = layout;
+    w->frames.resize(frames);
+}
+
+void rwvkWorldFrame(RwvkWorld *w, uint32_t frame)
+{
+    if (!w || frame >= w->frames.size())
+        return;
+    auto &f = w->frames[w->frame = frame];
+    for (auto pool : f.pools)
+        vkResetDescriptorPool(w->device, pool, 0);
+    f.pool = 0;
+    f.made.clear();
+    w->uniform = {};
+}
+
+static VkDescriptorSet allocate(RwvkWorld *w)
+{
+    auto &f = w->frames[w->frame];
+    for (;; ++f.pool) {
+        const bool fresh = f.pool == f.pools.size();
+        if (fresh) {
+            const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, poolSets},
+                                                  {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3 * poolSets}};
+            VkDescriptorPoolCreateInfo info = {};
+            info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+            info.maxSets = poolSets;
+            info.poolSizeCount = 2;
+            info.pPoolSizes = sizes;
+            VkDescriptorPool pool;
+            if (vkCreateDescriptorPool(w->device, &info, nullptr, &pool) != VK_SUCCESS)
+                return VK_NULL_HANDLE;
+            f.pools.push_back(pool);
+        }
+        VkDescriptorSetAllocateInfo info = {};
+        info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        info.descriptorPool = f.pools[f.pool];
+        info.descriptorSetCount = 1;
+        info.pSetLayouts = &w->setLayout;
+        VkDescriptorSet set;
+        if (vkAllocateDescriptorSets(w->device, &info, &set) == VK_SUCCESS)
+            return set;
+        if (fresh) // Not a full pool, then.
+            return VK_NULL_HANDLE;
+    }
+}
+
+static bool bindSet(RwvkWorld *w, VkCommandBuffer cmd, VkPipelineLayout layout, VkWriteDescriptorSet *writes, uint32_t n)
+{
+    // A set holds the buffer and its range, not the offset.
+    VkDescriptorBufferInfo buffer = {};
+    std::string key;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (writes[i].pBufferInfo) {
+            buffer = *writes[i].pBufferInfo;
+            continue;
+        }
+        const auto &image = *writes[i].pImageInfo;
+        key.append(reinterpret_cast<const char *>(&writes[i].dstBinding), sizeof(uint32_t));
+        key.append(reinterpret_cast<const char *>(&image.sampler), sizeof(image.sampler));
+        key.append(reinterpret_cast<const char *>(&image.imageView), sizeof(image.imageView));
+        key.append(reinterpret_cast<const char *>(&image.imageLayout), sizeof(image.imageLayout));
+    }
+    const uint32_t offset = uint32_t(buffer.offset);
+    buffer.offset = 0;
+    key.append(reinterpret_cast<const char *>(&buffer.buffer), sizeof(buffer.buffer));
+    key.append(reinterpret_cast<const char *>(&buffer.range), sizeof(buffer.range));
+    auto &made = w->frames[w->frame].made;
+    auto found = made.find(key);
+    if (found == made.end()) {
+        const VkDescriptorSet set = allocate(w);
+        if (!set)
+            return false;
+        for (uint32_t i = 0; i < n; ++i) {
+            writes[i].dstSet = set;
+            if (writes[i].pBufferInfo)
+                writes[i].pBufferInfo = &buffer;
+        }
+        vkUpdateDescriptorSets(w->device, n, writes, 0, nullptr);
+        found = made.emplace(std::move(key), set).first;
+    }
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &found->second, 1, &offset);
+    return true;
+}
+
 bool rwvkWorldDescriptors(RwvkWorld *w, VkCommandBuffer cmd, VkPipelineLayout layout,
                           PFN_vkCmdPushDescriptorSetKHR push, const VkDescriptorBufferInfo *uniform,
                           const VkDescriptorImageInfo *images, uint32_t mask)
 {
-    if (!w || !cmd || !layout || !push || (mask & ~7u) || (mask && !images))
+    if (!w || !cmd || !layout || (!push && !w->setLayout) || (mask & ~7u) || (mask && !images))
         return false;
+    if (!push) {
+        if (uniform)
+            w->uniform = *uniform;
+        else if (w->uniform.buffer)
+            uniform = &w->uniform;
+    }
     VkWriteDescriptorSet writes[4] = {};
     uint32_t n = 0;
     for (uint32_t i = 0; i <= 3; ++i) {
@@ -174,14 +288,18 @@ bool rwvkWorldDescriptors(RwvkWorld *w, VkCommandBuffer cmd, VkPipelineLayout la
         write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         write.dstBinding = i;
         write.descriptorCount = 1;
-        write.descriptorType = i ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        write.descriptorType = i ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+                               : push ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
         if (i)
             write.pImageInfo = images + i - 1;
         else
             write.pBufferInfo = uniform;
     }
     if (n) {
-        push(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, n, writes);
+        if (push)
+            push(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, n, writes);
+        else if (!bindSet(w, cmd, layout, writes, n))
+            return false;
         ++w->stats.descriptors;
     }
     return true;

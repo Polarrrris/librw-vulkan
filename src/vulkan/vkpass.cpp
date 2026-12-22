@@ -254,7 +254,7 @@ void rwvkBlit(VkCommandBuffer cmd, VkImage source, VkImage dest, VkImageLayout l
 bool rwvkPresentPass(RwvkGpu *gpu, RwvkWorld *world, VkCommandBuffer cmd, const RwvkPresent *p)
 {
     if (!gpu || !world || !cmd || !p || !p->extent.width || !p->extent.height ||
-        !p->source.width || !p->source.height || !p->pipeline || !p->push) return false;
+        !p->source.width || !p->source.height || !p->pipeline) return false;
     order(cmd, color | transfer, surfaceWrites, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
     rwvkTransition(cmd, p->image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
                     VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
