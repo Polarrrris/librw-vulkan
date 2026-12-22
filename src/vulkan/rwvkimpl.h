@@ -138,7 +138,7 @@ struct UniformObject
 
 struct UniformDraw
 {
-	float32 alphaRef[4];
+	float32 alphaRef[4];	// min, max, 1: no texture (PS2 mode)
 	float32 fogData[4];
 	RGBAf fogColor;
 	RGBAf matColor;
@@ -204,6 +204,7 @@ void vkDeferDestroyView(VkImageView view);
 VkCommandBuffer vkGetTransferCmd(bool *isMain);
 bool vkRenderingToTarget(void);
 bool vkPs2Mode(void);
+bool vkGsMode(void);	// PS2 mode with the GS's math and alpha test
 VkRasterData *vkCreateDepthRaster(int32 width, int32 height);
 void vkForgetTarget(VkRasterData *vr);
 void vkReadFramebuffer(uint8 *rgb, int32 width, int32 height);

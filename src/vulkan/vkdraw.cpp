@@ -79,6 +79,9 @@ struct RwStateCache {
 static RwStateCache rwStateCache;
 
 static bool alphaStateDirty = true;
+// PS2 mode, see vkDraw
+enum GsTest { GSTEST_ALWAYS, GSTEST_PASS, GSTEST_FAIL };
+static int32 gsTest;
 static bool fogStateDirty = true;
 
 void
@@ -576,7 +579,16 @@ setMaterial(const RGBA &color, const SurfaceProperties &surfaceprops, float extr
 static void
 updateStateUniforms(void)
 {
-	if(alphaStateDirty){
+	if(vkGsMode()){
+		// 0x40 is what RW's PS2 driver tests against (TEST_1 = 0x5140b)
+		float32 ref[3] = { gsTest == GSTEST_PASS ? 64.0f/128.0f : -1000.0f,
+			gsTest == GSTEST_FAIL ? 64.0f/128.0f : 1000.0f,
+			rwStateCache.texstage[0].raster ? 0.0f : 1.0f };
+		if(memcmp(ref, uniformDraw.alphaRef, sizeof(ref)) != 0){
+			memcpy(uniformDraw.alphaRef, ref, sizeof(ref));
+			uniformDirty[UB_DRAW] = true;
+		}
+	}else if(alphaStateDirty){
 		switch(alphaFunc){
 		case ALPHAALWAYS:
 		default:
@@ -758,10 +770,11 @@ vkCreateShaders(void)
 	VkShaderModule envFL = MOD(spv_env_fl_vs);
 	VkShaderModule im2d = MOD(spv_im2d_vs);
 	VkShaderModule im3d = MOD(spv_im3d_vs);
-	VkShaderModule simple = MOD(spv_simple_fs);
-	VkShaderModule simpleNoAT = MOD(spv_simple_noat_fs);
-	VkShaderModule envfs = MOD(spv_env_fs);
-	VkShaderModule envfsNoAT = MOD(spv_env_noat_fs);
+	bool gs = vkGsMode();
+	VkShaderModule simple = gs ? MOD(spv_simple_gs_fs) : MOD(spv_simple_fs);
+	VkShaderModule simpleNoAT = gs ? simple : MOD(spv_simple_noat_fs);
+	VkShaderModule envfs = gs ? MOD(spv_env_gs_fs) : MOD(spv_env_fs);
+	VkShaderModule envfsNoAT = gs ? envfs : MOD(spv_env_noat_fs);
 
 	const uint32 IN_DEFAULT = 1<<0 | 1<<1 | 1<<2 | 1<<5;
 	const uint32 IN_SKIN = IN_DEFAULT | 1<<3 | 1<<4;
@@ -1515,11 +1528,9 @@ flushTextures(VkCommandBuffer cmd, int numStages)
 
 static int32 lastDrawLayout = -1;
 
-void
-vkDraw(VkPrimitiveTopology topo, int32 layout, uint32 count, uint32 first, bool indexed)
+static void
+drawPass(VkPrimitiveTopology topo, int32 layout, uint32 count, uint32 first, bool indexed)
 {
-	if(!vkBeginRendering())
-		return;
 	VkCommandBuffer cmd = vkGetDrawCmd();
 	VkShaderData *sh = currentShader->vk;
 
@@ -1535,10 +1546,10 @@ vkDraw(VkPrimitiveTopology topo, int32 layout, uint32 count, uint32 first, bool 
 		k.dst = rwStateCache.destblend;
 	}
 	k.ztest = rwStateCache.ztest ? 1 : 0;
-	k.zwrite = rwStateCache.zwrite ? 1 : 0;
+	k.zwrite = rwStateCache.zwrite && gsTest != GSTEST_FAIL ? 1 : 0;
 	k.cull = rwStateCache.cullmode == CULLBACK ? 1 :
 		rwStateCache.cullmode == CULLFRONT ? 2 : 0;
-	if(vkPs2Mode())	// the GS can't cull, and PS2 models have faces of both windings
+	if(vkGsMode())	// the GS can't cull, and PS2 models have faces of both windings
 		k.cull = 0;
 	k.stencil = rwStateCache.stencilenable ? 1 : 0;
 	if(k.stencil){
@@ -1598,6 +1609,24 @@ vkDraw(VkPrimitiveTopology topo, int32 layout, uint32 count, uint32 first, bool 
 	else
 		vkCmdDraw(cmd, count, 1, first, 0);
 	lastDrawLayout = layout;
+}
+
+void
+vkDraw(VkPrimitiveTopology topo, int32 layout, uint32 count, uint32 first, bool indexed)
+{
+	if(!vkBeginRendering())
+		return;
+	// On the PS2 pixels that fail the alpha test are still drawn, they only don't write
+	// depth (AFAIL = FB_ONLY). That takes two draws, unless there's nothing to fail or
+	// no depth is written anyway. The game's own (PC) alpha test isn't used.
+	gsTest = GSTEST_ALWAYS;
+	if(vkGsMode() && rwStateCache.alphaTestEnable && rwStateCache.zwrite && !rwStateCache.stencilenable){
+		gsTest = GSTEST_PASS;
+		drawPass(topo, layout, count, first, indexed);
+		gsTest = GSTEST_FAIL;
+	}
+	drawPass(topo, layout, count, first, indexed);
+	gsTest = GSTEST_ALWAYS;
 }
 
 }

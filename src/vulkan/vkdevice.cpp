@@ -201,6 +201,9 @@ static bool sceneMode;
 static bool sceneNative;	// RW_VK_PS2_RES=native: offscreen, but at the window's size
 static uint32 sceneW = 640, sceneH = 448;
 static bool sceneNearest;	// RW_VK_PS2_FILTER=nearest
+static bool sceneGs;		// the GS's math and alpha test. RW_VK_PS2_GS=0: off
+static bool sceneFlicker;	// blend neighbouring lines like the PS2's video output. RW_VK_PS2_FLICKER=0: off
+static bool scene16Bit;		// RW_VK_PS2_16BIT=1: dithered 16 bit frame buffer
 static VkExtent2D sceneExtent;	// of what cameras render to
 static VkImage sceneImage;
 static VmaAllocation sceneAlloc;
@@ -1003,6 +1006,7 @@ void vkSetViewportRect(int x, int y, int w, int h);	// vkdraw.cpp
 
 bool vkRenderingToTarget(void) { return passTarget != nil; }
 bool vkPs2Mode(void) { return sceneMode; }
+bool vkGsMode(void) { return sceneGs; }
 
 static bool
 acquireImage(void)
@@ -1897,6 +1901,12 @@ startVulkan(void)
 		}
 		e = getenv("RW_VK_PS2_FILTER");
 		sceneNearest = e && strcmp(e, "nearest") == 0;
+		e = getenv("RW_VK_PS2_GS");
+		sceneGs = sceneMode && !(e && atoi(e) == 0);
+		e = getenv("RW_VK_PS2_FLICKER");
+		sceneFlicker = !(e && atoi(e) == 0);
+		e = getenv("RW_VK_PS2_16BIT");
+		scene16Bit = e && atoi(e) != 0;
 	}
 
 	// multisampling: the largest supported count not above what was asked for
@@ -2047,6 +2057,10 @@ createOutput(void)
 		st[i].module = vkOutputModule(i == 0);
 		st[i].pName = "main";
 	}
+	VkBool32 consts[3] = { sceneFlicker, scene16Bit, sceneNearest };	// output.frag
+	VkSpecializationMapEntry ents[3] = { { 0, 0, 4 }, { 1, 4, 4 }, { 2, 8, 4 } };
+	VkSpecializationInfo spec = { 3, ents, sizeof(consts), consts };
+	st[1].pSpecializationInfo = &spec;
 	VkPipelineVertexInputStateCreateInfo vi = {};
 	vi.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
 	VkPipelineInputAssemblyStateCreateInfo ia = {};

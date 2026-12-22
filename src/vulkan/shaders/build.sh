@@ -24,6 +24,8 @@ gen simple_fs         frag simple.frag
 gen simple_noat_fs    frag simple.frag -DNO_ALPHATEST
 gen env_fs            frag matfx_env.frag
 gen env_noat_fs       frag matfx_env.frag -DNO_ALPHATEST
+gen simple_gs_fs     frag simple_gs.frag
+gen env_gs_fs        frag matfx_env_gs.frag
 gen output_vs         vert output.vert
 gen output_fs         frag output.frag
 rm -rf $TMP
