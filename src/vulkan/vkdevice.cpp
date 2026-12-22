@@ -1008,6 +1008,14 @@ bool vkRenderingToTarget(void) { return passTarget != nil; }
 bool vkPs2Mode(void) { return sceneMode; }
 bool vkGsMode(void) { return sceneGs; }
 
+bool32
+ps2FrameSize(int32 *width, int32 *height)
+{
+	*width = sceneExtent.width;
+	*height = sceneExtent.height;
+	return sceneGs;
+}
+
 static bool
 acquireImage(void)
 {

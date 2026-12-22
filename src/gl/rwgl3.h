@@ -189,6 +189,9 @@ enum {
 // im2d shader) draws it, u_xform is set like for normal im2d
 void im2DRenderIndexedPrimitiveCustom(PrimitiveType primType, AttribDesc *attribs, int32 numAttribs,
 	void *vertices, int32 numVertices, void *indices, int32 numIndices);
+// PS2 mode (RW_VK_PS2): size of the emulated frame buffer, false if the mode is off.
+// Screen coordinates are still those of the camera raster.
+bool32 ps2FrameSize(int32 *width, int32 *height);
 #endif
 void setAttribPointers(AttribDesc *attribDescs, int32 numAttribs);
 void disableAttribPointers(AttribDesc *attribDescs, int32 numAttribs);
