@@ -199,6 +199,8 @@ VkCommandBuffer vkGetDrawCmd(void);
 void vkFlushUploadsAndWait(void);
 void *vkRingAlloc(uint32 size, uint32 align, VkBuffer *buf, VkDeviceSize *offset, uint32 reserve = 0);
 
+void *vkStage(uint32 size, VkBuffer *buf, VkDeviceSize *offset);	// for a copy to an image, in this frame
+
 void vkDeferDestroyBuffer(VkBuffer buf, VmaAllocation alloc);
 void vkDeferDestroyImage(VkImage img, VkImageView view, VmaAllocation alloc);
 void vkDeferFreeSet(VkDescriptorSet set);
@@ -229,6 +231,10 @@ Raster *vkAstcFromSource(uint64 source);	// nil: not cached
 void vkAstcNoteSource(uint64 source, Raster *raster, int32 depth, int32 format);
 bool vkAstcRevert(VkRasterData *vr);	// back to RGBA8 with the same contents
 bool vkAstcReadLevel(VkRasterData *vr, int32 level, uint8 *rgba);
+// DXT textures on GPUs without BC formats: their blocks are converted as they are uploaded (vkbcastc.cpp)
+bool vkAstcTakesDxt(void);
+VkFormat vkAstcDxtFormat(void);	// of the images made for them
+void vkAstcUploadDxt(VkRasterData *vr, int32 level, VkFormat dxt, int32 w, int32 h, const uint8 *data, uint32 size);
 int32 vkGetFramebufferWidth(void);
 int32 vkGetFramebufferHeight(void);
 

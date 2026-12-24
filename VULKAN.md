@@ -43,7 +43,7 @@ system, SDL's kmsdrm video driver makes it with `VK_KHR_display`.
 | Frames and buffers | 2 frames in flight, per-frame ring buffers for uniforms and vertices |
 | Rasters | textures, camera textures as render targets, z rasters |
 | Framebuffer access | `RenderFast` framebuffer copies; camera raster lock (framebuffer readback) |
-| Texture formats | DXT1/3/5 as BC formats when the GPU supports them; everything else RGBA8 |
+| Texture formats | DXT1/3/5 as BC formats when the GPU supports them, else as ASTC when it supports that; everything else RGBA8 |
 | Quality settings | anisotropic filtering, MSAA (`DEVICESETMULTISAMPLINGLEVELS`) |
 | Pipelines | the driver's pipeline cache is kept on disk; pipelines used before, and a shipped list's, are created by a background thread |
 | ASTC | textures are transcoded to ASTC 4x4 in the background and cached on disk (see below) |
@@ -58,7 +58,12 @@ The GL3 shader API works as follows:
 
 ### ASTC
 
-On GPUs with ASTC (e.g. Mali), textures are first uploaded as RGBA8. Once all of a
+On GPUs with ASTC but no BC formats (e.g. Mali), the blocks of DXT textures are converted to
+ASTC 4x4 as they are uploaded (`vkbcastc.cpp`, shared with hosts that have their own renderer).
+That needs no search and is exact but for rounding, so these textures take no part in what follows.
+Nearly all of Vice City's are DXT; most of GTA III's have palettes.
+
+Other textures are first uploaded as RGBA8. Once all of a
 texture's mip levels are written, a low priority thread encodes it to ASTC 4x4 with ARM's
 astc-encoder (`src/vulkan/ext/astcenc`, Apache 2.0), and the image is swapped for the
 ASTC one. That cuts texture memory and bandwidth by 4x.
@@ -72,12 +77,16 @@ a hash of its data as stored there. Such a texture is then loaded from the pack 
 without decompressing, converting and uploading it as RGBA8 first.
 
 ### Shared core
+
 `vkcore.h` is the layer below the drawing: memory, frames in flight, the per-frame ring buffer,
 deferred destruction, submission and the swapchain. It knows no engine or window. Both `vkdevice.cpp`
 (librw's own backend) and `vkframe.cpp` (hosts with their own renderer) are built on it.
 
 `vkwarm.h`, also for both: a thread that makes pipelines ahead of the draws that need them and does
 slow writes, and the driver's pipeline cache on disk. Which pipelines are worth making is the renderer's.
+
+Data for textures is copied from `Core::stage`'s buffers, by both. Each frame keeps one of 1 MB and
+frees the others it needed once the GPU is done, so loading a level doesn't leave the ring large.
 
 ### Pipelines
 
@@ -107,8 +116,7 @@ A game controls it with these functions in `rwgl3.h`:
 `vkborrow.h`, `vkframe.h`, `vkstream.h`, `vkworker.h`, `vkmesh.h`, `vkscreen.h`, `vkpass.h`,
 `vkmaterial.h` and `vkworld.h` are for a host that has its own window and Vulkan 1.3 device:
 frames and memory, a typed command stream, a render worker thread and self-contained draws.
-[reSA](https://github.com/Polarrrris/reSA) is built on them. Here, BC textures are converted
-to ASTC 4x4 block by block on GPUs that have ASTC but not BC.
+[reSA](https://github.com/Polarrrris/reSA) is built on them.
 
 ### Environment variables
 
@@ -123,7 +131,7 @@ to ASTC 4x4 block by block on GPUs that have ASTC but not BC.
 | `RW_VK_ASTC_ENCODE=1` | fills the ASTC cache even without ASTC support (to prepare one on a PC) |
 | `RW_VK_ASTC_TEST=1` | without ASTC support: uses decoded ASTC in RGBA8 images, to check the results |
 | `RW_VK_ASTC_DIRECT=0` | always loads textures through RGBA8 |
-| `RW_VK_NO_BC=1` | as if the GPU had no BC formats. With `RW_VK_ASTC_ENCODE=1`, prepares the ASTC cache of such a device on a PC |
+| `RW_VK_NO_BC=1` | as if the GPU had no BC formats. With `RW_VK_ASTC_TEST=1`, prepares the ASTC cache of such a device on a PC |
 | `RW_VK_WARM=0` | no background thread: recorded pipelines are created at startup, the list isn't used |
 | `RW_VK_PS2=1` | turns PS2 mode on |
 | `RW_VK_PS2_RES=WxH` | size of its frame buffer; `native` is the size of the window |

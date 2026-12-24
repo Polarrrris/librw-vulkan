@@ -15,7 +15,9 @@ struct Bits {
     uint64_t w[2] = {};
     void put(unsigned at, unsigned count, uint32_t v)
     {
-        for (unsigned i = 0; i < count; ++i, ++at) w[at / 64] |= uint64_t((v >> i) & 1) << (at % 64);
+        const uint64_t bits = uint64_t(v) & ((uint64_t(1) << count) - 1);
+        w[at / 64] |= bits << (at % 64);
+        if (at % 64 + count > 64) w[1] |= bits >> (64 - at % 64);
     }
 };
 
@@ -81,11 +83,11 @@ void put48(Bits &b, unsigned at, const int v[8])
     }
 }
 
-// Weights go from the block's last bit down.
+// Weights go from the block's last bit down, each with its low bit first from there.
 void putWeights(Bits &b, const uint8_t *w, unsigned count, unsigned bits)
 {
-    for (unsigned i = 0; i < count; ++i)
-        for (unsigned j = 0; j < bits; ++j) b.put(127 - (i * bits + j), 1, w[i] >> j);
+    static const uint8_t reversed[16] = {0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15};
+    for (unsigned i = 0; i < count; ++i) b.put(128 - (i + 1) * bits, bits, reversed[w[i] & 15] >> (4 - bits));
 }
 
 unsigned word(const uint8_t *s) { return s[0] | unsigned(s[1]) << 8; }

@@ -48,6 +48,7 @@ struct Garbage
 	VkFramebuffer fb;
 	VkDescriptorSet set;
 	VkDescriptorPool pool;	// of the set
+	bool staging;		// a buffer of stage's: not counted in freedBuffers
 };
 
 struct CoreFrame
@@ -60,6 +61,8 @@ struct CoreFrame
 	std::vector<RingChunk> chunks;
 	size_t curChunk;
 	VkDeviceSize ringOffset;
+	CoreBuffer staging;	// STAGING_SIZE, made when first needed
+	VkDeviceSize stagingOffset;
 	std::vector<Garbage> garbage;
 };
 
@@ -103,6 +106,11 @@ struct Core
 	// reserve: the space a descriptor's range covers from here on
 	VkResult slice(VkDeviceSize size, VkDeviceSize align, VkDeviceSize reserve, RingSlice *out);
 	VkResult addChunk(VkDeviceSize size);
+	// Space to copy texture data to the GPU from. Not the ring: its chunks are kept, and loading a
+	// level takes many times what a frame does. Each frame keeps one staging buffer; what doesn't
+	// fit goes to others, which are garbage at once.
+	enum { STAGING_SIZE = 1<<20 };
+	VkResult stage(VkDeviceSize size, VkDeviceSize align, RingSlice *out);
 
 	// Must outlive every frame that may have used it
 	void discard(const Garbage &g);

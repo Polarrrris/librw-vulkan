@@ -342,6 +342,17 @@ vkRingAlloc(uint32 size, uint32 align, VkBuffer *buf, VkDeviceSize *offset, uint
 	return s.mapped;
 }
 
+void*
+vkStage(uint32 size, VkBuffer *buf, VkDeviceSize *offset)
+{
+	beginFrameSlot();
+	RingSlice s;
+	VKCHECK(core.stage(size, 16, &s));
+	*buf = s.buf;
+	*offset = s.offset;
+	return s.mapped;
+}
+
 VkDescriptorSet
 vkCurrentUboSet(void)
 {

@@ -35,6 +35,13 @@ minDimension(Raster *raster)
 	return GETGL3RASTEREXT(raster)->isCompressed ? 4 : 1;
 }
 
+// a DXT texture whose image is in another format
+static bool
+convertedDxt(Gl3Raster *natras)
+{
+	return natras->isCompressed && natras->vk->format != (VkFormat)natras->internalFormat;
+}
+
 static uint32
 getLevelSize(Raster *raster, int32 level)
 {
@@ -331,28 +338,18 @@ uploadLevel(VkRasterData *vr, int32 level, int32 w, int32 h, uint8 *pixels, uint
 {
 	if(size == 0)
 		size = w*h*4;
-	VkBufferCreateInfo bci = {};
-	bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-	bci.size = size;
-	bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
-	VmaAllocationCreateInfo aci = {};
-	aci.usage = VMA_MEMORY_USAGE_AUTO;
-	aci.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
 	VkBuffer buf;
-	VmaAllocation alloc;
-	VmaAllocationInfo ai;
-	VKCHECK(vmaCreateBuffer(vkGlobals.allocator, &bci, &aci, &buf, &alloc, &ai));
-	memcpy(ai.pMappedData, pixels, size);
-	vmaFlushAllocation(vkGlobals.allocator, alloc, 0, VK_WHOLE_SIZE);
+	VkDeviceSize offset;
+	memcpy(vkStage(size, &buf, &offset), pixels, size);
 
 	levelExtent(vr, level, &w, &h);
 	VkCommandBuffer cmd = vkGetUploadCmd();
 	vkTransitionForUpload(cmd, vr);
 	VkBufferImageCopy c = {};
+	c.bufferOffset = offset;
 	c.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, (uint32)level, 0, 1 };
 	c.imageExtent = { (uint32)w, (uint32)h, 1 };
 	vkCmdCopyBufferToImage(cmd, buf, vr->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
-	vkDeferDestroyBuffer(buf, alloc);
 }
 
 void
@@ -653,7 +650,13 @@ rasterLock(Raster *raster, int32 level, int32 lockMode)
 		raster->pixels = px;
 
 		if(lockMode & Raster::LOCKREAD || !(lockMode & Raster::LOCKNOFETCH)){
-			if(natras->vk && vkIsAstcFormat(natras->vk->format)){
+			if(natras->vk && convertedDxt(natras)){
+				// the blocks are gone. Nothing reads them
+				static bool warned;
+				if(!warned) fprintf(stderr, "librw vulkan: can't read back a converted DXT texture\n");
+				warned = true;
+				memset(px, 0, allocSz);
+			}else if(natras->vk && vkIsAstcFormat(natras->vk->format)){
 				if(!vkAstcReadLevel(natras->vk, level, px))
 					memset(px, 0, allocSz);
 			}else if(natras->vk)
@@ -702,6 +705,11 @@ rasterUnlock(Raster *raster, int32 level)
 	case Raster::CAMERATEXTURE:
 		if(raster->privateFlags & Raster::LOCKWRITE && natras->vk){
 			VkRasterData *vr = natras->vk;
+			if(convertedDxt(natras)){
+				vkAstcUploadDxt(vr, level, (VkFormat)natras->internalFormat, raster->width, raster->height,
+					raster->pixels, getLevelSize(raster, level));
+				break;
+			}
 			// written again after it was transcoded
 			if(vkIsAstcFormat(vr->format))
 				vkAstcRevert(vr);
@@ -917,7 +925,7 @@ void
 allocateDXT(Raster *raster, int32 dxt, int32 numLevels, bool32 hasAlpha)
 {
 	assert(raster->type == Raster::TEXTURE);
-	assert(gl3Caps.dxtSupported);
+	assert(gl3Caps.dxtSupported || vkAstcTakesDxt());
 
 	Gl3Raster *natras = GETGL3RASTEREXT(raster);
 	VkFormat fmt;
@@ -956,7 +964,8 @@ allocateDXT(Raster *raster, int32 dxt, int32 numLevels, bool32 hasAlpha)
 		natras->numLevels = 1;	// can't generate compressed levels
 
 	// compressed images need dimensions in whole blocks for the mip chain
-	natras->vk = createImage(raster->width, raster->height, natras->numLevels, false, fmt);
+	natras->vk = createImage(raster->width, raster->height, natras->numLevels, false,
+		gl3Caps.dxtSupported ? fmt : vkAstcDxtFormat());
 	natras->filterMode = 0;
 	natras->addressU = 0;
 	natras->addressV = 0;
@@ -1044,7 +1053,7 @@ readNativeTexture(Stream *stream)
 
 	Raster *raster;
 	if(flags & 2){
-		if(!gl3Caps.dxtSupported){
+		if(!gl3Caps.dxtSupported && !vkAstcTakesDxt()){
 			tex->destroy();
 			RWERROR((ERR_FORMAT_UNSUPPORTED));
 			return nil;

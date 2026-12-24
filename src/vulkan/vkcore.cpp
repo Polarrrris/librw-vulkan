@@ -67,6 +67,7 @@ Core::close(void)
 		freeGarbage(&f);
 		for(RingChunk &c : f.chunks)
 			vmaDestroyBuffer(allocator, c.mem.buf, c.mem.alloc);
+		if(f.staging.buf) vmaDestroyBuffer(allocator, f.staging.buf, f.staging.alloc);
 		vkDestroyFence(device, f.fence, nullptr);
 		vkDestroySemaphore(device, f.acquireSem, nullptr);
 		vkDestroyCommandPool(device, f.pool, nullptr);
@@ -101,6 +102,7 @@ Core::begin(uint32_t n)
 	if(r != VK_SUCCESS) return r;
 	f->curChunk = 0;
 	f->ringOffset = 0;
+	f->stagingOffset = 0;
 	frame = f;
 	return VK_SUCCESS;
 }
@@ -198,6 +200,31 @@ Core::slice(VkDeviceSize size, VkDeviceSize align, VkDeviceSize reserve, RingSli
 	return VK_SUCCESS;
 }
 
+VkResult
+Core::stage(VkDeviceSize size, VkDeviceSize align, RingSlice *out)
+{
+	CoreFrame *f = frame;
+	VkDeviceSize off = (f->stagingOffset + align-1)/align*align;
+	CoreBuffer b = f->staging;
+	const bool own = size > STAGING_SIZE/2;
+	if(own || b.buf == VK_NULL_HANDLE || off + size > STAGING_SIZE){
+		VkResult r = createBuffer(own ? size : (VkDeviceSize)STAGING_SIZE, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false, &b);
+		if(r != VK_SUCCESS) return r;
+		Garbage g = {};
+		g.staging = true;
+		g.buf = own ? b.buf : f->staging.buf;
+		g.alloc = own ? b.alloc : f->staging.alloc;
+		if(g.buf) discard(g);
+		if(!own) f->staging = b;
+		off = 0;
+	}
+	if(!own) f->stagingOffset = off + size;
+	out->buf = b.buf;
+	out->offset = off;
+	out->mapped = b.mapped + off;
+	return VK_SUCCESS;
+}
+
 void
 Core::destroy(const Garbage &g)
 {
@@ -207,7 +234,7 @@ Core::destroy(const Garbage &g)
 		if(v) vkDestroyImageView(device, v, nullptr);
 	if(g.buf){
 		vmaDestroyBuffer(allocator, g.buf, g.alloc);
-		freedBuffers++;
+		if(!g.staging) freedBuffers++;
 	}
 	if(g.img){
 		vmaDestroyImage(allocator, g.img, g.alloc);

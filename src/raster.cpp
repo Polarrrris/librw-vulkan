@@ -20,7 +20,7 @@
 
 #ifdef RW_VULKAN
 namespace rw { namespace gl3 { extern int32 vkLosslessTextures;
-	bool vkAstcDirect(void); uint64 vkAstcHash(uint64, const void*, size_t);
+	bool vkAstcTakesDxt(void); bool vkAstcDirect(void); uint64 vkAstcHash(uint64, const void*, size_t);
 	Raster *vkAstcFromSource(uint64); void vkAstcNoteSource(uint64, Raster*, int32 depth, int32 format); } }	// vkraster.cpp
 #endif
 
@@ -435,7 +435,11 @@ d3d_to_gl3(rw::Raster *ras)
 #ifdef RW_GL3
 	using namespace rw;
 
+#ifdef RW_VULKAN
+	if(!gl3::gl3Caps.dxtSupported && !gl3::vkAstcTakesDxt())
+#else
 	if(!gl3::gl3Caps.dxtSupported)
+#endif
 		return nil;
 
 	int dxt = 0;

@@ -446,6 +446,18 @@ VkResult rwvkGpuSlice(RwvkGpu *g, VkDeviceSize bytes, VkDeviceSize align, RwvkSl
     return VK_SUCCESS;
 }
 
+// For copies to images: see Core::stage. Not exported.
+VkResult rwvkGpuStage(RwvkGpu *g, VkDeviceSize bytes, RwvkSlice *out)
+{
+    if (!g || !g->recording || !out || !bytes) return VK_ERROR_INITIALIZATION_FAILED;
+    rwvk::RingSlice s;
+    VkResult r = g->core.stage(bytes, 16, &s);
+    if (r != VK_SUCCESS) return r;
+    *out = {s.buf, s.offset, s.mapped};
+    ++g->stats.slices;
+    return VK_SUCCESS;
+}
+
 VkResult rwvkGpuUniform(RwvkGpu *g, const void *data, size_t bytes, bool dirty, RwvkUniformSlice *cache)
 {
     if (!g || !g->recording || !cache || !data || !bytes || bytes > g->uniformLimit)

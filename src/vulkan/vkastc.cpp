@@ -33,6 +33,7 @@
 #ifdef RW_VULKAN
 
 #include "rwvkimpl.h"
+#include "vkmaterial.h"
 #include "ext/astcenc/astcenc.h"
 
 #define PLUGIN_ID 0
@@ -531,14 +532,8 @@ vkAstcTick(void)
 }
 
 static bool
-decodeLevel(const std::vector<uint8> &data, VkRasterData *vr, int32 level, uint8 *rgba)
+decodeBlocks(const uint8 *data, uint32 w, uint32 h, uint8 *rgba)
 {
-	size_t off = 0;
-	for(int32 l = 0; l < level; l++)
-		off += astcSize(levelDim(vr->width, l), levelDim(vr->height, l));
-	uint32 w = levelDim(vr->width, level), h = levelDim(vr->height, level);
-	if(off + astcSize(w, h) > data.size())
-		return false;
 	void *slice = rgba;
 	astcenc_image img;
 	img.dim_x = w;
@@ -547,9 +542,50 @@ decodeLevel(const std::vector<uint8> &data, VkRasterData *vr, int32 level, uint8
 	img.data_type = ASTCENC_TYPE_U8;
 	img.data = &slice;
 	astcenc_swizzle swz = { ASTCENC_SWZ_R, ASTCENC_SWZ_G, ASTCENC_SWZ_B, ASTCENC_SWZ_A };
-	astcenc_error e = astcenc_decompress_image(decCtx, data.data()+off, astcSize(w, h), &img, &swz, 0);
+	astcenc_error e = astcenc_decompress_image(decCtx, data, astcSize(w, h), &img, &swz, 0);
 	astcenc_decompress_reset(decCtx);
 	return e == ASTCENC_SUCCESS;
+}
+
+static bool
+decodeLevel(const std::vector<uint8> &data, VkRasterData *vr, int32 level, uint8 *rgba)
+{
+	size_t off = 0;
+	for(int32 l = 0; l < level; l++)
+		off += astcSize(levelDim(vr->width, l), levelDim(vr->height, l));
+	uint32 w = levelDim(vr->width, level), h = levelDim(vr->height, level);
+	if(off + astcSize(w, h) > data.size())
+		return false;
+	return decodeBlocks(data.data()+off, w, h, rgba);
+}
+
+bool vkAstcTakesDxt(void) { return apply; }
+
+VkFormat
+vkAstcDxtFormat(void)
+{
+	return testDecode ? VK_FORMAT_R8G8B8A8_UNORM : ASTC_FORMAT;
+}
+
+void
+vkAstcUploadDxt(VkRasterData *vr, int32 level, VkFormat dxt, int32 w, int32 h, const uint8 *data, uint32 size)
+{
+	// the host formats of vkmaterial.h
+	uint32 f = dxt == VK_FORMAT_BC1_RGB_UNORM_BLOCK ? 7 : dxt == VK_FORMAT_BC1_RGBA_UNORM_BLOCK ? 8 :
+		dxt == VK_FORMAT_BC2_UNORM_BLOCK ? 9 : 10;
+	std::vector<uint8> out(astcSize(w, h));
+	if(!rwvkAstc(f, w, h, data, size, out.data(), out.size())){
+		fprintf(stderr, "librw vulkan: can't convert a %dx%d DXT level\n", w, h);
+		return;
+	}
+	if(testDecode){
+		std::vector<uint8> rgba(w*h*4);
+		w = levelDim(vr->width, level);
+		h = levelDim(vr->height, level);
+		if(decodeBlocks(out.data(), w, h, rgba.data()))
+			vkUploadLevelData(vr, level, rgba.data(), w*h*4);
+	}else
+		vkUploadLevelData(vr, level, out.data(), out.size());
 }
 
 bool

@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cstring>
 
+VkResult rwvkGpuStage(RwvkGpu *, VkDeviceSize bytes, RwvkSlice *); // vkframe.cpp
+
 namespace {
 const unsigned bpp[] = {4, 3, 2, 2, 2, 1, 2};
 const VkFormat formats[] = {
@@ -109,7 +111,7 @@ VkResult rwvkStageMip(RwvkGpu *gpu, uint32_t f, VkExtent2D base, uint32_t level,
     const size_t size = expand ? size_t(stride) * rows * 4
                       : convert == RWVK_ASTC ? size_t((w + 3ull) / 4) * ((h + 3ull) / 4) * 16 : bytes;
     RwvkSlice dst = {};
-    const VkResult result = rwvkGpuSlice(gpu, size, 16, &dst);
+    const VkResult result = rwvkGpuStage(gpu, size, &dst);
     if (result != VK_SUCCESS) return result;
     if (!(convert == RWVK_ASTC ? rwvkAstc(f, w, h, src, bytes, dst.mapped, size)
                                : rwvkPixels(f, stride, rows, expand, src, bytes, dst.mapped, size))) return VK_ERROR_INITIALIZATION_FAILED;
