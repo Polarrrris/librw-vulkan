@@ -1,4 +1,6 @@
 add_library(librw_skeleton
+    camera.cpp
+    camera.h
     glfw.cpp
     sdl2.cpp
     sdl3.cpp
@@ -39,6 +41,11 @@ target_link_libraries(librw_skeleton
         librw
 )
 
+if(NINTENDO_SWITCH)
+    # ImGui's own starts a process, which the Switch can't
+    target_compile_definitions(librw_skeleton PRIVATE IMGUI_DISABLE_DEFAULT_SHELL_FUNCTIONS)
+endif()
+
 if (LIBRW_GL3_GFXLIB MATCHES "SDL[23]")
     target_compile_definitions(librw_skeleton PRIVATE SDL_MAIN_HANDLED)
 endif()
@@ -52,6 +59,7 @@ target_include_directories(librw_skeleton
 if(LIBRW_INSTALL)
     install(
         FILES
+            camera.h
             skeleton.h
         DESTINATION "${LIBRW_INSTALL_INCLUDEDIR}/skeleton"
     )
