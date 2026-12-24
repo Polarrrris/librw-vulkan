@@ -17,6 +17,7 @@ struct RwvkPipelineState {
 struct RwvkPipelineKey { uint32_t words[27]; };
 struct RwvkDynamic {
     int32_t viewport[4], scissor[4];
+    float shift[2]; // Of the viewport, for sampling elsewhere than in a pixel's middle.
     bool clip, bias, depthTest, depthWrite, stencil;
     VkCompareOp depthOp;
     VkStencilOpState ops;

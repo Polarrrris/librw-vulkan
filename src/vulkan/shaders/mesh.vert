@@ -18,6 +18,12 @@ layout(location = 1) out vec2 v_tex0;
 layout(location = 2) out vec3 v_env;
 layout(location = 3) out vec3 v_specular;
 layout(location = 4) out float v_fog;
+#ifdef GS
+// Interpolated on the screen, as the GS does; v_clip.x goes over to the true values where the console's VU would have
+// cut the triangle at the view's edge (header_vs.glsl)
+layout(location = 5) out vec4 v_colorP;
+layout(location = 6) out vec2 v_clip;
+#endif
 
 void
 main(void)
@@ -80,4 +86,10 @@ main(void)
 	// Not clamped here: a triangle that reaches nearer than the fog's start would be fogged all over.
 	v_fog = FOG ? (position.w - u_fog.x)*u_fog.y : 0.0;
 	gl_Position = vec4(position.xy, (position.z + position.w)*0.5, position.w);
+#ifdef GS
+	v_fog = clamp(v_fog, 0.0, 1.0);
+	v_colorP = v_color;
+	v_clip = vec2(gl_Position.w <= 0.0 || gl_Position.z < 0.0 ? 1.0 :
+		clamp((max(abs(position.x), abs(position.y))/position.w - 1.0)*2.0, 0.0, 1.0), v_fog);
+#endif
 }

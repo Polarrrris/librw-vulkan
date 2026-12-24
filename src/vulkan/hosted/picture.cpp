@@ -20,7 +20,7 @@ const Code fragments[VARIANTS] = {CODE(spv_ps2_0_fs), CODE(spv_ps2_1_fs), CODE(s
 
 Image scene, sceneDepth;
 RwvkPs2 options;    // As they were when the picture began.
-bool open, inScene; // Without a scene of its own the picture is drawn on the back buffer at once.
+bool open, inScene; // Without memory for a scene the picture is drawn on the back buffer at once, with PC's maths.
 VkSampler samplers[2];
 
 VkSampler Sampler(VkFilter filter)
@@ -97,7 +97,12 @@ bool MakeScene(uint32_t width, uint32_t height)
 }
 } // namespace
 
-Image &FrameColor() { return inScene ? scene : BackBuffer(); }
+static Image *instead;
+void DrawPictureTo(Image *image) { instead = image; }
+Image &FrameColor() { return instead ? *instead : inScene ? scene : BackBuffer(); }
+bool InPicture() { return inScene; }
+bool ConsoleMath() { return inScene && !currentTarget; }
+VkSampler PictureSampler() { return Sampler(VK_FILTER_LINEAR); }
 bool ConsoleAlphaTest() { return open && !currentTarget && options.alphaTest; }
 
 void ToFrame(int32_t *rect, bool corners)
@@ -123,7 +128,6 @@ static void Begin()
     const uint32_t most = properties.limits.maxImageDimension2D;
     const uint32_t width = options.width && options.height ? std::min(options.width, most) : back.width;
     const uint32_t height = options.width && options.height ? std::min(options.height, most) : back.height;
-    if (width == back.width && height == back.height && !options.flicker && !options.colors16 && options.aspect <= 0) return;
     if (!MakeScene(width, height)) return;
     EndRendering();
     inScene = true;

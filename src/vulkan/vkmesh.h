@@ -21,7 +21,9 @@ enum : uint32_t {
     RWVK_MESH_SKIN4 = 1u << 13,
     RWVK_MESH_LIGHT_SHIFT = 14,
     RWVK_MESH_LIGHTS = 7u << RWVK_MESH_LIGHT_SHIFT,
-    RWVK_MESH_FLAGS = (1u << 17) - 1,
+    RWVK_MESH_GS = 1u << 17,            // The PlayStation 2's Graphics Synthesizer: its whole-number maths, with
+                                        // colour and fog linear on the screen, and its alpha test.
+    RWVK_MESH_FLAGS = (1u << 18) - 1,
     RWVK_MESH_ENV = RWVK_MESH_ENV_NORMAL | RWVK_MESH_ENV_TEXCOORD,
     RWVK_MESH_SKIN = RWVK_MESH_SKIN3 | RWVK_MESH_SKIN4
 };

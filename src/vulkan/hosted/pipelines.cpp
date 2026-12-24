@@ -13,7 +13,7 @@ namespace {
 enum { INPUTS = RWVK_IN_COUNT };
 RwvkRenderState state;
 int32_t viewport[4] = {0, 0, 640, 480};
-bool dynamicChanged = true;
+bool dynamicChanged = true, consoleViewport;
 VkPipeline current;
 
 std::string Key(uint32_t program, const RwvkPipelineState &st)
@@ -135,7 +135,12 @@ void SetDynamicState(VkCommandBuffer cmd)
     d.depthOp = state.depthOp;
     d.ops = {state.fail, state.pass, state.depthFail, state.stencilOp, state.stencilMask, state.stencilWriteMask,
              state.stencilRef};
-    d.cull = state.cullDisabled ? 0 : VkCullModeFlags(state.cullMode);
+    if (consoleViewport) {
+        d.shift[0] = 0.5f;
+        d.shift[1] = -0.5f;
+    }
+    // The console draws both sides of everything.
+    d.cull = state.cullDisabled || ConsoleMath() ? 0 : VkCullModeFlags(state.cullMode);
     d.front = state.winding ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE;
     const Image &color = TargetColor();
     rwvkDynamic(cmd, {color.width, color.height}, &d);
@@ -153,6 +158,11 @@ void SetViewport(const RwvkViewport *v)
     const int32_t next[4] = {v->x, v->y, int32_t(v->width), int32_t(v->height)};
     memcpy(viewport, next, sizeof(viewport));
     dynamicChanged = true;
+}
+void ConsoleViewport(bool on)
+{
+    dynamicChanged |= on != consoleViewport;
+    consoleViewport = on;
 }
 void InvalidateState()
 {

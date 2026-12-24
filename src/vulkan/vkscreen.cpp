@@ -6,8 +6,10 @@ namespace {
 struct Code { const uint32_t *words; size_t bytes; };
 #define CODE(name) {name, sizeof(name)}
 const Code stages[2][RWVK_SCREEN_VARIANTS] = {
-    {CODE(spv_screen_vs), CODE(spv_screen_tex_vs), CODE(spv_screen_vs), CODE(spv_screen_tex_vs)},
-    {CODE(spv_screen_fs), CODE(spv_screen_tex_fs), CODE(spv_screen_at_fs), CODE(spv_screen_tex_at_fs)}};
+    {CODE(spv_screen_vs), CODE(spv_screen_tex_vs), CODE(spv_screen_vs), CODE(spv_screen_tex_vs),
+     CODE(spv_screen_vs), CODE(spv_screen_tex_vs), CODE(spv_screen_vs), CODE(spv_screen_tex_vs)},
+    {CODE(spv_screen_fs), CODE(spv_screen_tex_fs), CODE(spv_screen_at_fs), CODE(spv_screen_tex_at_fs),
+     CODE(spv_screen_gs_fs), CODE(spv_screen_tex_gs_fs), CODE(spv_screen_at_gs_fs), CODE(spv_screen_tex_at_gs_fs)}};
 #undef CODE
 struct Request { VkDevice device; uint32_t flags; };
 

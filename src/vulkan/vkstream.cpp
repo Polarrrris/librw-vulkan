@@ -34,7 +34,7 @@ struct RwvkStream {
 };
 static_assert(offsetof(RwvkMeshBlock, specularPower) == (RWVK_MESH_ROWS - 1)*16, "Mesh uniform rows");
 
-RwvkStream *rwvkStreamOpenV7(uint32_t capacity)
+RwvkStream *rwvkStreamOpenV8(uint32_t capacity)
 {
     // Keep padded record spans and header additions inside uint32_t.
     if (capacity < sizeof(Header) + 8 || capacity > INT32_MAX) return nullptr;
@@ -362,6 +362,7 @@ static uint32_t commandSize(uint32_t kind)
     case RWVK_VIEWPORT: return sizeof(RwvkViewport);
     case RWVK_CLEAR: return sizeof(RwvkClear);
     case RWVK_READBACK: return sizeof(RwvkReadback);
+    case RWVK_CONSOLE_PASS: return sizeof(RwvkConsolePass);
     case RWVK_PICTURE:
     case RWVK_PRESENT: return sizeof(uint32_t);
     case RWVK_INIT_TEXTURE:
@@ -434,6 +435,12 @@ RwvkStreamResult rwvkStreamEnqueue(RwvkStream *s, RwvkOp op, const void *data, u
     case RWVK_PICTURE:
         if (unpack<uint32_t>(data) > 1) return RWVK_STREAM_INVALID;
         break;
+    case RWVK_CONSOLE_PASS: {
+        const auto pass = unpack<RwvkConsolePass>(data);
+        if (pass.kind >= RWVK_CONSOLE_KINDS || pass.count > RWVK_CONSOLE_SPRITES ||
+            (pass.kind == RWVK_CONSOLE_HAZE && (pass.size[0] <= 0 || pass.size[1] <= 0))) return RWVK_STREAM_INVALID;
+        break;
+    }
     case RWVK_STATE:
         if (unpack<RwvkStateChange>(data).key > RWVK_COLOR_MASK) return RWVK_STREAM_INVALID;
         break;
@@ -646,6 +653,12 @@ static bool dispatchCommand(RwvkStream *s, const RwvkDispatch &r, const unsigned
     case RWVK_PICTURE: {
         if (!r.picture) return false;
         r.picture(unpack<uint32_t>(src));
+        break;
+    }
+    case RWVK_CONSOLE_PASS: {
+        if (!r.consolePass) return false;
+        const auto value = unpack<RwvkConsolePass>(src);
+        r.consolePass(&value);
         break;
     }
     case RWVK_PRESENT: {

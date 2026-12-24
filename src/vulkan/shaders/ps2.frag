@@ -22,7 +22,7 @@ pixel(ivec2 p)
 	ivec3 c = ivec3(texelFetch(scene, p, 0).rgb*255.0 + 0.5);
 	int line = size.y - 1 - p.y;	// from the top, as the GS counts
 	c = clamp(c + dimx[(line & 3)*4 + (p.x & 3)], 0, 255) >> 3;
-	return vec3(c)/31.0;
+	return vec3(c << 3)/255.0;	// the video output puts nothing in the three bits below
 }
 #endif
 
@@ -30,7 +30,8 @@ vec3
 line(vec2 uv)
 {
 #ifndef COLORS16
-	return texture(scene, uv).rgb;
+	// As dark as the 16 bits leave it on average: half a step lost, and half of 255 by the pattern
+	return max(texture(scene, uv).rgb - 4.0/255.0, 0.0);
 #else
 	vec2 p = uv*vec2(textureSize(scene, 0));
 #ifdef NEAREST

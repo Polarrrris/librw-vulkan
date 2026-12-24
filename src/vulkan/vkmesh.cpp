@@ -7,8 +7,10 @@ namespace {
 
 struct Code { const uint32_t *words; size_t bytes; };
 #define CODE(name) {name, sizeof(name)}
-const Code vertexCode[] = {CODE(spv_mesh_vs), CODE(spv_mesh_skin_vs)};
-const Code fragmentCode[] = {CODE(spv_mesh_fs), CODE(spv_mesh_tex_fs), CODE(spv_mesh_env_fs), CODE(spv_mesh_tex_env_fs)};
+const Code vertexCode[] = {CODE(spv_mesh_vs), CODE(spv_mesh_skin_vs), CODE(spv_mesh_gs_vs), CODE(spv_mesh_skin_gs_vs)};
+const Code fragmentCode[] = {CODE(spv_mesh_fs), CODE(spv_mesh_tex_fs), CODE(spv_mesh_env_fs), CODE(spv_mesh_tex_env_fs),
+                             CODE(spv_mesh_gs_fs), CODE(spv_mesh_tex_gs_fs), CODE(spv_mesh_env_gs_fs),
+                             CODE(spv_mesh_tex_env_gs_fs)};
 #undef CODE
 struct Request { VkDevice device; uint32_t vertex, fragment; };
 
@@ -21,7 +23,7 @@ uint32_t vertexFlags(uint32_t flags)
 uint32_t fragmentFlags(uint32_t flags)
 {
     const uint32_t used = flags & (RWVK_MESH_TEXTURED | RWVK_MESH_ALPHA_TEST | RWVK_MESH_MATERIAL_COLOR |
-                                   RWVK_MESH_FOG | RWVK_MESH_SPECULAR);
+                                   RWVK_MESH_FOG | RWVK_MESH_SPECULAR | RWVK_MESH_GS);
     return used | (flags & RWVK_MESH_ENV ? uint32_t(RWVK_MESH_ENV_NORMAL) : 0);
 }
 
@@ -47,8 +49,9 @@ VkShaderModule load(void *context, bool vertex)
 {
     const auto &r = *static_cast<Request *>(context);
     const uint32_t flags = vertex ? r.vertex : r.fragment;
-    const Code &code = vertex ? vertexCode[flags & RWVK_MESH_SKIN ? 1 : 0] :
-        fragmentCode[(flags & RWVK_MESH_TEXTURED ? 1 : 0) + (flags & RWVK_MESH_ENV ? 2 : 0)];
+    const Code &code = vertex ? vertexCode[(flags & RWVK_MESH_SKIN ? 1 : 0) + (flags & RWVK_MESH_GS ? 2 : 0)] :
+        fragmentCode[(flags & RWVK_MESH_TEXTURED ? 1 : 0) + (flags & RWVK_MESH_ENV ? 2 : 0) +
+                     (flags & RWVK_MESH_GS ? 4 : 0)];
     std::vector<uint32_t> words(code.words, code.words + code.bytes/4);
     VkShaderModule module = VK_NULL_HANDLE;
     if (!specialize(words, flags)) return VK_NULL_HANDLE;

@@ -168,6 +168,8 @@ RWVK_RENDERER_API void rwvkSetViewport(int32_t x, int32_t y, uint32_t width, uin
 // coordinates stay the back buffer's. The swap ends a picture that's still open. Nothing if ps2 isn't enabled.
 RWVK_RENDERER_API void rwvkBeginPicture();
 RWVK_RENDERER_API void rwvkEndPicture();
+// Within a picture: a pass over all that's drawn so far. Nothing outside of one.
+RWVK_RENDERER_API void rwvkConsolePass(const RwvkConsolePass &);
 RWVK_RENDERER_API void rwvkClear(uint32_t flags, const float color[4], float depth, int32_t stencil,
                                  const RwvkClearRect *clip = NULL);
 // RGBA rows of the selected target, from the bottom one. The render thread has caught up before and after.

@@ -18,5 +18,11 @@ gen spv_mesh_fs       mesh.frag
 gen spv_mesh_tex_fs   mesh.frag -DTEX0
 gen spv_mesh_env_fs   mesh.frag -DTEX1
 gen spv_mesh_tex_env_fs mesh.frag -DTEX0 -DTEX1
+gen spv_mesh_gs_vs    mesh.vert -DGS
+gen spv_mesh_skin_gs_vs mesh.vert -DSKIN -DGS
+gen spv_mesh_gs_fs    mesh.frag -DGS
+gen spv_mesh_tex_gs_fs mesh.frag -DTEX0 -DGS
+gen spv_mesh_env_gs_fs mesh.frag -DTEX1 -DGS
+gen spv_mesh_tex_env_gs_fs mesh.frag -DTEX0 -DTEX1 -DGS
 mv $TMP/out ../vkmesh.inc
 rm -rf $TMP
