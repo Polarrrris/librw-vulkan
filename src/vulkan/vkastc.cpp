@@ -49,6 +49,7 @@ enum {
 };
 static const VkFormat ASTC_FORMAT = VK_FORMAT_ASTC_4x4_UNORM_BLOCK;
 
+extern int32 vkLosslessTextures;	// vkraster.cpp
 static bool active;	// transcoding at all
 static bool testDecode;	// RW_VK_ASTC_TEST: use decoded ASTC in RGBA8 images (for GPUs without ASTC)
 static bool apply;	// using ASTC images (GPU supports them)
@@ -312,7 +313,8 @@ useAstc(VkRasterData *vr, const std::vector<uint8> &data)
 		}
 		return;
 	}
-	vkReplaceImage(vr, ASTC_FORMAT);
+	if(vr->format != ASTC_FORMAT)
+		vkReplaceImage(vr, ASTC_FORMAT);
 	size_t off = 0;
 	for(int32 l = 0; l < vr->numLevels; l++){
 		uint32 sz = astcSize(levelDim(vr->width, l), levelDim(vr->height, l));
@@ -381,6 +383,117 @@ vkAstcLevelWritten(VkRasterData *vr, int32 level, const uint8 *rgba, int32 w, in
 		jobQueue.push_back(j);
 	}
 	jobCond.notify_one();
+}
+
+/*
+ * Direct loading: a texture from the game's files is recognized by its data as stored there, so that
+ * a cached one needn't be decompressed, converted and uploaded as RGBA8 first.
+ * astc4x4.src has what the conversion made of each: the raster and the pack's entry.
+ * RW_VK_ASTC_DIRECT=0 turns this off.
+ */
+
+struct SourceRecord
+{
+	uint64 source, hash;
+	int32 width, height, depth, format;
+	uint32 hasAlpha, pad;
+};
+enum { SOURCE_MAGIC = 0x434b5342, SOURCE_VERSION = 1 };	// "BSKC"
+static std::unordered_map<uint64, SourceRecord> sources;
+static FILE *sourceFile;
+extern VkFormat vkNewTextureFormat;	// vkraster.cpp
+
+static bool
+directEnabled(void)
+{
+	static const bool on = getenv("RW_VK_ASTC_DIRECT") == nil || atoi(getenv("RW_VK_ASTC_DIRECT")) != 0;
+	return on;
+}
+
+static void
+openSources(void)
+{
+	std::string name = std::string(vkCacheDir()) + "/astc4x4.src";
+	uint32 hdr[2];
+	sourceFile = fopen(name.c_str(), "r+b");
+	if(sourceFile && fread(hdr, 4, 2, sourceFile) == 2 && hdr[0] == SOURCE_MAGIC && hdr[1] == SOURCE_VERSION){
+		SourceRecord r;
+		while(fread(&r, sizeof(r), 1, sourceFile) == 1)
+			sources[r.source] = r;
+		// after the last whole record
+		fseek(sourceFile, 8 + (ftell(sourceFile)-8)/sizeof(r)*sizeof(r), SEEK_SET);
+		return;
+	}
+	if(sourceFile)
+		fclose(sourceFile);
+	sourceFile = fopen(name.c_str(), "w+b");
+	if(sourceFile){
+		hdr[0] = SOURCE_MAGIC;
+		hdr[1] = SOURCE_VERSION;
+		fwrite(hdr, 4, 2, sourceFile);
+		fflush(sourceFile);
+	}
+}
+
+uint64
+vkAstcHash(uint64 hsh, const void *data, size_t n)
+{
+	const uint8 *p = (const uint8*)data;
+	size_t i = 0;
+	for(; i + 8 <= n; i += 8){
+		uint64 v;
+		memcpy(&v, p+i, 8);
+		hsh = (hsh ^ v) * 0x100000001B3ULL;
+		hsh ^= hsh >> 29;
+	}
+	for(; i < n; i++)
+		hsh = (hsh ^ p[i]) * 0x100000001B3ULL;
+	return hsh ^ n;
+}
+
+bool
+vkAstcDirect(void)
+{
+	return active && directEnabled() && vkLosslessTextures == 0;
+}
+
+// The finished texture, if its blocks are cached
+Raster*
+vkAstcFromSource(uint64 source)
+{
+	auto it = sources.find(source);
+	std::vector<uint8> data;
+	if(it == sources.end() || !apply || !readCached(it->second.hash, &data))
+		return nil;
+	const SourceRecord &r = it->second;
+	if(!testDecode)
+		vkNewTextureFormat = ASTC_FORMAT;
+	Raster *raster = Raster::create(r.width, r.height, r.depth, r.format);
+	vkNewTextureFormat = VK_FORMAT_R8G8B8A8_UNORM;
+	if(raster == nil)
+		return nil;
+	Gl3Raster *natras = GETGL3RASTEREXT(raster);
+	natras->hasAlpha = r.hasAlpha != 0;
+	useAstc(natras->vk, data);
+	TexState &t = textures[natras->vk];
+	t.state = TRANSCODED;
+	t.serial = 0;
+	t.hash = r.hash;
+	return raster;
+}
+
+// The conversion made this of the source
+void
+vkAstcNoteSource(uint64 source, Raster *raster, int32 depth, int32 format)
+{
+	Gl3Raster *natras = GETGL3RASTEREXT(raster);
+	auto it = textures.find(natras->vk);
+	if(it == textures.end() || it->second.hash == 0 || sourceFile == nil || sources.count(source))
+		return;
+	SourceRecord r = { source, it->second.hash, raster->width, raster->height, depth, format, natras->hasAlpha, 0 };
+	sources[source] = r;
+	fwrite(&r, sizeof(r), 1, sourceFile);
+	fflush(sourceFile);
 }
 
 void
@@ -504,6 +617,7 @@ vkAstcInit(void)
 	astcenc_config_init(ASTCENC_PRF_LDR, BLOCK, BLOCK, 1, ASTCENC_PRE_FAST, ASTCENC_FLG_DECOMPRESS_ONLY, &dcfg);
 	astcenc_context_alloc(&dcfg, 1, &decCtx, nil);
 	openCache();
+	openSources();
 	quitWorker = false;
 	worker = std::thread(workerMain);
 	if(getenv("RW_VK_VERBOSE"))
@@ -531,8 +645,10 @@ vkAstcShutdown(void)
 	textures.clear();
 	if(packFile) fclose(packFile);
 	if(indexFile) fclose(indexFile);
-	packFile = indexFile = nil;
+	if(sourceFile) fclose(sourceFile);
+	packFile = indexFile = sourceFile = nil;
 	packIndex.clear();
+	sources.clear();
 	astcenc_context_free(encCtx);
 	astcenc_context_free(decCtx);
 	encCtx = decCtx = nil;

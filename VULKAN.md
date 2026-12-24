@@ -42,7 +42,7 @@ system, SDL's kmsdrm video driver makes it with `VK_KHR_display`.
 | Framebuffer access | `RenderFast` framebuffer copies; camera raster lock (framebuffer readback) |
 | Texture formats | DXT1/3/5 as BC formats when the GPU supports them; everything else RGBA8 |
 | Quality settings | anisotropic filtering, MSAA (`DEVICESETMULTISAMPLINGLEVELS`) |
-| Pipelines | the driver's pipeline cache is kept on disk, and pipelines used before are created at startup |
+| Pipelines | the driver's pipeline cache is kept on disk; pipelines used before, and a shipped list's, are created by a background thread |
 | ASTC | textures are transcoded to ASTC 4x4 in the background and cached on disk (see below) |
 | GL3 shader API | see below |
 
@@ -64,6 +64,17 @@ Results go to `astc4x4.pack` in the cache directory, keyed by a hash of the text
 The next time a texture is loaded, its ASTC version is used right away. Textures that are
 written more than once are left as RGBA8.
 
+`astc4x4.src` remembers which entry each D3D8/D3D9 texture of the game's files became, by
+a hash of its data as stored there. Such a texture is then loaded from the pack directly,
+without decompressing, converting and uploading it as RGBA8 first.
+
+### Pipelines
+
+`src/vulkan/vkpipelist.inc` lists pipelines recorded in earlier runs of the games
+(`tools/mkpipelist.py` makes it from their `pipelines.keys`). Entries whose shader a game
+doesn't have are skipped. A draw that needs a pipeline before the background thread got to
+it makes it itself.
+
 ### Environment variables
 
 | Variable | Effect |
@@ -76,6 +87,9 @@ written more than once are left as RGBA8.
 | `RW_VK_ASTC=0` | no ASTC transcoding |
 | `RW_VK_ASTC_ENCODE=1` | fills the ASTC cache even without ASTC support (to prepare one on a PC) |
 | `RW_VK_ASTC_TEST=1` | without ASTC support: uses decoded ASTC in RGBA8 images, to check the results |
+| `RW_VK_ASTC_DIRECT=0` | always loads textures through RGBA8 |
+| `RW_VK_NO_BC=1` | as if the GPU had no BC formats. With `RW_VK_ASTC_ENCODE=1`, prepares the ASTC cache of such a device on a PC |
+| `RW_VK_WARM=0` | no background thread: recorded pipelines are created at startup, the list isn't used |
 
 ## re3
 

@@ -74,6 +74,7 @@ void vkLoadPipelineCacheData(std::vector<uint8> *data);
 void vkSavePipelineState(void);
 void vkPipelineStateTick(void);	// once per frame, saves now and then
 void vkPrewarmPipelines(VkShaderData *sd);	// nil: the built-in shaders
+void vkPrewarmAllPipelines(void);	// of every shader there is
 
 extern Shader *im2dShader, *im3dShader;
 extern Shader *skinShader, *skinShader_noAT, *skinShader_fullLight, *skinShader_fullLight_noAT;
@@ -219,6 +220,11 @@ bool vkAstcActive(void);
 bool vkIsAstcFormat(VkFormat f);
 void vkAstcLevelWritten(VkRasterData *vr, int32 level, const uint8 *rgba, int32 w, int32 h, bool autogenMips);
 void vkAstcForget(VkRasterData *vr);
+// textures from the game's files, recognized by their data as stored there
+bool vkAstcDirect(void);
+uint64 vkAstcHash(uint64 hsh, const void *data, size_t n);
+Raster *vkAstcFromSource(uint64 source);	// nil: not cached
+void vkAstcNoteSource(uint64 source, Raster *raster, int32 depth, int32 format);
 bool vkAstcRevert(VkRasterData *vr);	// back to RGBA8 with the same contents
 bool vkAstcReadLevel(VkRasterData *vr, int32 level, uint8 *rgba);
 int32 vkGetFramebufferWidth(void);

@@ -19,7 +19,9 @@
 #define PLUGIN_ID 0
 
 #ifdef RW_VULKAN
-namespace rw { namespace gl3 { extern int32 vkLosslessTextures; } }	// vkraster.cpp
+namespace rw { namespace gl3 { extern int32 vkLosslessTextures;
+	bool vkAstcDirect(void); uint64 vkAstcHash(uint64, const void*, size_t);
+	Raster *vkAstcFromSource(uint64); void vkAstcNoteSource(uint64, Raster*, int32 depth, int32 format); } }	// vkraster.cpp
 #endif
 
 namespace rw {
@@ -535,6 +537,26 @@ Raster::convertTexToCurrentPlatform(rw::Raster *ras)
 		}
 	}
 
+#ifdef RW_VULKAN
+	uint64 source = 0;
+	if((ras->platform == PLATFORM_D3D8 || ras->platform == PLATFORM_D3D9) && gl3::vkAstcDirect()){
+		d3d::D3dRaster *d3dras = GETD3DRASTEREXT(ras);
+		RasterLevels *levels = (RasterLevels*)d3dras->texture;
+		const int32 head[] = { ras->width, ras->height, ras->depth, ras->format, (int32)d3dras->format,
+			d3dras->hasAlpha, d3dras->customFormat, d3dras->autogenMipmap, levels->numlevels };
+		source = gl3::vkAstcHash(0x9E3779B97F4A7C15ULL, head, sizeof(head));
+		if(ras->format & (Raster::PAL4 | Raster::PAL8))
+			source = gl3::vkAstcHash(source, d3dras->palette, ras->format & Raster::PAL4 ? 16*4 : 256*4);
+		for(int32 i = 0; i < levels->numlevels; i++)
+			source = gl3::vkAstcHash(source, levels->levels[i].data, levels->levels[i].size);
+		Raster *newras = gl3::vkAstcFromSource(source);
+		if(newras){
+			ras->destroy();
+			return newras;
+		}
+	}
+#endif
+
 	// fall back to going through Image directly
 	int32 width, height, depth, format;
 	Image *img = ras->toImage();
@@ -563,6 +585,8 @@ Raster::convertTexToCurrentPlatform(rw::Raster *ras)
 	}
 #ifdef RW_VULKAN
 	if(lossless) gl3::vkLosslessTextures--;
+	if(source)
+		gl3::vkAstcNoteSource(source, newras, depth, format);
 #endif
 	ras->destroy();
 	ras = newras;

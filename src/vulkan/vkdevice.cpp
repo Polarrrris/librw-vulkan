@@ -1117,7 +1117,7 @@ changeSceneMode(void)
 	createOutput();
 	// everything is drawn only once this has worked, acquireImage tries again
 	recreateSwapchain();
-	vkPrewarmPipelines(nil);
+	vkPrewarmAllPipelines();
 }
 
 void vkResetDrawState(void);	// vkdraw.cpp
@@ -2016,7 +2016,7 @@ startVulkan(void)
 	VkPhysicalDeviceFeatures avail, feats = {};
 	vkGetPhysicalDeviceFeatures(vkGlobals.physDevice, &avail);
 	feats.samplerAnisotropy = avail.samplerAnisotropy;
-	feats.textureCompressionBC = avail.textureCompressionBC;
+	feats.textureCompressionBC = avail.textureCompressionBC && getenv("RW_VK_NO_BC") == nil;
 	feats.textureCompressionASTC_LDR = avail.textureCompressionASTC_LDR;
 	vkGlobals.features = feats;
 	gl3Caps.dxtSupported = !!feats.textureCompressionBC;

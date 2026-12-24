@@ -1,4 +1,14 @@
 // librw GL3 platform on Vulkan: render state, uniforms, shaders, pipelines, drawing.
+#include <thread>
+#include <mutex>
+#include <condition_variable>
+#include <deque>
+#include <functional>
+#ifdef __linux__
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1034,11 +1044,33 @@ keyToInt(const PipeKey &k)
 	return v;
 }
 
-static VkPipeline
-createPipeline(const PipeKey &k)
+// All a pipeline is made from, copied, so that another thread can make it
+struct PipeDesc
+{
+	PipeKey k;
+	VkShaderModule vs, fs;
+	uint32 inputMask;
+	bool generic;
+	VertexLayout vl;
+	VkRenderPass pass;
+	VkSampleCountFlagBits samples;
+};
+
+static PipeDesc
+describePipeline(const PipeKey &k)
 {
 	VkShaderData *sh = vkGetShaderData(k.shader);
-	VertexLayout &vl = vertexLayouts[k.layout];
+	return PipeDesc{ k, sh->vs, sh->fs, sh->inputMask, sh->generic, vertexLayouts[k.layout],
+		k.rt ? vkGlobals.targetPass : vkGlobals.renderPass,
+		k.rt ? VK_SAMPLE_COUNT_1_BIT : vkGlobals.samples };
+}
+
+static VkPipeline
+createPipeline(const PipeDesc &desc)
+{
+	const PipeKey &k = desc.k;
+	const PipeDesc *sh = &desc;
+	const VertexLayout &vl = desc.vl;
 
 	// binding 0: the vertex data, binding 1: GL default attribute value
 	VkVertexInputBindingDescription bind[2];
@@ -1052,7 +1084,7 @@ createPipeline(const PipeKey &k)
 	uint32 numAttr = 0;
 	uint32 have = 0;
 	for(int i = 0; i < vl.numAttribs; i++){
-		AttribDesc *a = &vl.attribs[i];
+		const AttribDesc *a = &vl.attribs[i];
 		if((sh->inputMask & (1<<a->index)) == 0)
 			continue;
 		attr[numAttr].location = a->index;
@@ -1127,9 +1159,9 @@ createPipeline(const PipeKey &k)
 	dy.dynamicStateCount = 5;
 	dy.pDynamicStates = dyn;
 
-	RwvkPipeline state = {vkGlobals.pipeLayout, k.rt ? vkGlobals.targetPass : vkGlobals.renderPass,
+	RwvkPipeline state = {vkGlobals.pipeLayout, desc.pass,
 	                      nil, sh->vs, sh->fs, (VkPrimitiveTopology)k.topology,
-	                      k.rt ? VK_SAMPLE_COUNT_1_BIT : vkGlobals.samples, &vi, &rs, &ds, &cba, &dy};
+	                      desc.samples, &vi, &rs, &ds, &cba, &dy};
 	VkPipeline p;
 	VKCHECK(rwvkCreatePipeline(vkGlobals.device, vkGlobals.pipeCache, &state, &p));
 	return p;
@@ -1216,10 +1248,49 @@ vkLoadPipelineCacheData(std::vector<uint8> *data)
 		data->clear();
 }
 
+static bool
+warmEnabled(void)
+{
+	static const bool on = getenv("RW_VK_WARM") == nil || atoi(getenv("RW_VK_WARM")) != 0;
+	return on;
+}
+
+#include "vkpipelist.inc"	// pipeDefaults
+static void loadPipeFile(void);
+
 static void
 loadPipeRecords(void)
 {
 	pipeRecordsLoaded = true;
+	loadPipeFile();
+	if(!warmEnabled())
+		return;
+	// the shipped list: "shader-hash built-in-id key attributes", then six numbers each
+	for(const char *line : pipeDefaults){
+		PipeRecord r;
+		memset(&r, 0, sizeof(r));
+		unsigned long long hash, key;
+		int used;
+		if(sscanf(line, "%llx %u %llx %u%n", &hash, &r.builtinId, &key, &r.numAttribs, &used) != 4 || r.numAttribs > 16)
+			continue;
+		r.shaderHash = hash;
+		r.keyBits = key;
+		bool ok = true;
+		for(uint32 i = 0; i < r.numAttribs && ok; i++){
+			line += used;
+			AttribDesc &a = r.attribs[i];
+			ok = sscanf(line, "%u %d %d %d %u %u%n", &a.index, &a.type, &a.normalized, &a.size, &a.stride, &a.offset, &used) == 6;
+		}
+		for(PipeRecord &o : pipeRecords)
+			ok = ok && memcmp(&o, &r, sizeof(r)) != 0;
+		if(ok && pipeRecords.size() < MAX_PIPERECS)
+			pipeRecords.push_back(r);
+	}
+}
+
+static void
+loadPipeFile(void)
+{
 	std::vector<uint8> d;
 	if(!readFile(cacheFile("pipelines.keys"), &d) || d.size() < 12)
 		return;
@@ -1265,6 +1336,136 @@ recordPipeline(const PipeKey &k)
 	newPipelines++;
 }
 
+/*
+ * Pipelines made ahead by a thread of their own: the ones recorded in earlier runs and the
+ * shipped list's. A draw that needs one early takes it from the queue and makes it itself, or
+ * waits for the one being made. The thread also writes the cache files, which take long on an SD card.
+ * RW_VK_WARM=0: as before, the recorded ones at the start and everything else in the frame that needs it.
+ */
+
+struct WarmState
+{
+	struct Job { uint64 key; PipeDesc desc; };
+	std::mutex mutex;
+	std::condition_variable work, done;
+	std::deque<Job> jobs;
+	std::vector<std::pair<uint64, VkPipeline>> made;
+	std::function<void(void)> save;
+	uint64 building;
+	bool busy, stop;
+};
+// never destroyed: an exit without a shutdown would destroy it under the thread
+static WarmState &warm = *new WarmState();
+static std::thread *warmThread;
+
+static void
+warmLoop(void)
+{
+#ifdef __linux__
+	setpriority(PRIO_PROCESS, syscall(SYS_gettid), 5);	// the game comes first
+#endif
+	std::unique_lock<std::mutex> lock(warm.mutex);
+	for(;;){
+		warm.work.wait(lock, []{ return warm.stop || !warm.jobs.empty() || warm.save; });
+		if(warm.stop)
+			return;
+		if(warm.jobs.empty()){
+			std::function<void(void)> save;
+			save.swap(warm.save);
+			lock.unlock();
+			save();
+			lock.lock();
+			continue;
+		}
+		WarmState::Job job = warm.jobs.front();
+		warm.jobs.pop_front();
+		warm.building = job.key;
+		warm.busy = true;
+		lock.unlock();
+		VkPipeline p = createPipeline(job.desc);
+		lock.lock();
+		warm.busy = false;
+		warm.made.push_back({ job.key, p });
+		warm.done.notify_all();
+	}
+}
+
+static void
+warmStart(void)
+{
+	if(warmThread == nil)
+		warmThread = new std::thread(warmLoop);
+}
+
+// with the mutex held
+static void
+warmTake(void)
+{
+	for(auto &m : warm.made){
+		pipelines[m.first] = m.second;
+		newPipelines++;	// the driver's cache has grown
+	}
+	warm.made.clear();
+}
+
+// The pipeline if it's made or being made. Else the caller makes it.
+static VkPipeline
+warmFind(uint64 key)
+{
+	if(warmThread == nil)
+		return VK_NULL_HANDLE;
+	std::unique_lock<std::mutex> lock(warm.mutex);
+	warm.done.wait(lock, [key]{ return !(warm.busy && warm.building == key); });
+	warmTake();
+	auto it = pipelines.find(key);
+	if(it != pipelines.end())
+		return it->second;
+	for(auto j = warm.jobs.begin(); j != warm.jobs.end(); ++j)
+		if(j->key == key){
+			warm.jobs.erase(j);
+			break;
+		}
+	return VK_NULL_HANDLE;
+}
+
+// Forget the queued pipelines of a shader and wait for the one being made
+static void
+warmForget(int32 id)
+{
+	if(warmThread == nil)
+		return;
+	std::unique_lock<std::mutex> lock(warm.mutex);
+	for(auto j = warm.jobs.begin(); j != warm.jobs.end();)
+		if((int32)(j->key & 0x7F) == id)
+			j = warm.jobs.erase(j);
+		else
+			++j;
+	warm.done.wait(lock, [id]{ return !(warm.busy && (int32)(warm.building & 0x7F) == id); });
+	warmTake();
+}
+
+static void
+warmStop(void)
+{
+	if(warmThread == nil)
+		return;
+	{
+		std::lock_guard<std::mutex> lock(warm.mutex);
+		warm.jobs.clear();
+		warm.stop = true;
+		warm.work.notify_one();
+	}
+	warmThread->join();
+	delete warmThread;
+	warmThread = nil;
+	warm.stop = false;
+	if(warm.save){	// not written yet: the next save does it
+		warm.save = nullptr;
+		newPipelines++;
+	}
+	warmTake();
+}
+
 // create the recorded pipelines of a shader, or of all built-in shaders
 void
 vkPrewarmPipelines(VkShaderData *sd)
@@ -1293,46 +1494,89 @@ vkPrewarmPipelines(VkShaderData *sd)
 		uint64 key = keyToInt(k);
 		if(pipelines.count(key))
 			continue;
-		pipelines[key] = createPipeline(k);
 		n++;
+		if(!warmEnabled()){
+			pipelines[key] = createPipeline(describePipeline(k));
+			continue;
+		}
+		warmStart();
+		std::lock_guard<std::mutex> lock(warm.mutex);
+		bool known = warm.busy && warm.building == key;
+		for(auto &j : warm.jobs)
+			known = known || j.key == key;
+		for(auto &m : warm.made)
+			known = known || m.first == key;
+		if(!known)
+			warm.jobs.push_back({ key, describePipeline(k) });
+		warm.work.notify_one();
 	}
 	if(n && getenv("RW_VK_VERBOSE"))
-		fprintf(stderr, "librw vulkan: prewarmed %d pipelines\n", n);
+		fprintf(stderr, "librw vulkan: %s %d pipelines\n", warmEnabled() ? "queued" : "prewarmed", n);
 }
 
 void
-vkSavePipelineState(void)
+vkPrewarmAllPipelines(void)
 {
-	framesSinceSave = 0;
-	if(newPipelines == 0)
-		return;
-	newPipelines = 0;
+	vkPrewarmPipelines(nil);
+	for(int i = SH_NUM; i < VK_MAX_SHADERS; i++)
+		if(shaderTable[i])
+			vkPrewarmPipelines(shaderTable[i]);
+}
+
+static void
+savePipelineState(const std::vector<PipeRecord> &records)
+{
 	size_t sz = 0;
 	if(vkGetPipelineCacheData(vkGlobals.device, vkGlobals.pipeCache, &sz, nil) == VK_SUCCESS && sz){
 		std::vector<uint8> d(sz);
 		if(vkGetPipelineCacheData(vkGlobals.device, vkGlobals.pipeCache, &sz, d.data()) == VK_SUCCESS)
 			writeFile(cacheFile("pipelines.bin"), d.data(), sz);
 	}
-	std::vector<uint8> d(12 + pipeRecords.size()*sizeof(PipeRecord));
-	uint32 hdr[3] = { PIPEREC_MAGIC, PIPEREC_VERSION, (uint32)pipeRecords.size() };
+	std::vector<uint8> d(12 + records.size()*sizeof(PipeRecord));
+	uint32 hdr[3] = { PIPEREC_MAGIC, PIPEREC_VERSION, (uint32)records.size() };
 	memcpy(d.data(), hdr, 12);
-	memcpy(d.data()+12, pipeRecords.data(), pipeRecords.size()*sizeof(PipeRecord));
+	memcpy(d.data()+12, records.data(), records.size()*sizeof(PipeRecord));
 	writeFile(cacheFile("pipelines.keys"), d.data(), d.size());
+}
+
+void
+vkSavePipelineState(void)
+{
+	warmStop();
+	framesSinceSave = 0;
+	if(newPipelines == 0)
+		return;
+	newPipelines = 0;
+	savePipelineState(pipeRecords);
 }
 
 // games are often killed rather than closed, so save some time after new pipelines appeared
 void
 vkPipelineStateTick(void)
 {
+	if(warmThread){
+		std::lock_guard<std::mutex> lock(warm.mutex);
+		warmTake();
+	}
 	if(newPipelines == 0)
 		return;
-	if(++framesSinceSave >= 600)
-		vkSavePipelineState();
+	if(++framesSinceSave >= 600){
+		if(warmEnabled()){
+			framesSinceSave = 0;
+			newPipelines = 0;
+			warmStart();
+			std::lock_guard<std::mutex> lock(warm.mutex);
+			warm.save = [records = pipeRecords]{ savePipelineState(records); };
+			warm.work.notify_one();
+		}else
+			vkSavePipelineState();
+	}
 }
 
 void
 vkDestroyPipelinesOfShader(int32 id)
 {
+	warmForget(id);
 	bool any = false;
 	for(auto &kv : pipelines)
 		if((int32)(kv.first & 0x7F) == id){
@@ -1358,6 +1602,7 @@ vkDestroyPipelinesOfShader(int32 id)
 void
 vkDestroyPipelines(void)
 {
+	warmStop();
 	for(auto &kv : pipelines)
 		vkDestroyPipeline(vkGlobals.device, kv.second, nil);
 	pipelines.clear();
@@ -1564,7 +1809,9 @@ drawPass(VkPrimitiveTopology topo, int32 layout, uint32 count, uint32 first, boo
 	VkPipeline p;
 	auto it = pipelines.find(key);
 	if(it == pipelines.end()){
-		p = createPipeline(k);
+		p = warmFind(key);
+		if(p == VK_NULL_HANDLE)
+			p = createPipeline(describePipeline(k));
 		pipelines[key] = p;
 		recordPipeline(k);
 	}else

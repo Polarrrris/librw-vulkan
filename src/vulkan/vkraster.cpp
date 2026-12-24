@@ -472,6 +472,8 @@ readbackLevel(VkRasterData *vr, int32 level, int32 w, int32 h, uint8 *dst, uint3
  * Raster interface
  */
 
+VkFormat vkNewTextureFormat = VK_FORMAT_R8G8B8A8_UNORM;	// vkastc.cpp: ASTC, when the blocks are at hand
+
 static Raster*
 rasterCreateTexture(Raster *raster)
 {
@@ -517,7 +519,7 @@ rasterCreateTexture(Raster *raster)
 	natras->autogenMipmap = (raster->format & (Raster::MIPMAP|Raster::AUTOMIPMAP)) == (Raster::MIPMAP|Raster::AUTOMIPMAP);
 	// unlike GL we allocate the full chain for autogen and expose only level 0 to RW
 	natras->vk = createImage(raster->width, raster->height,
-		natras->autogenMipmap ? fullLevels : natras->numLevels);
+		natras->autogenMipmap ? fullLevels : natras->numLevels, false, vkNewTextureFormat);
 	if(natras->autogenMipmap)
 		natras->numLevels = 1;
 
