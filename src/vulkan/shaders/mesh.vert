@@ -13,6 +13,8 @@ layout(location = 5) in uvec4 in_bones;
 #endif
 layout(location = 7) in vec2 in_tex1;
 
+// a pass over the same mesh meets the same depths
+invariant gl_Position;
 layout(location = 0) out vec4 v_color;
 layout(location = 1) out vec2 v_tex0;
 layout(location = 2) out vec3 v_env;
@@ -66,7 +68,21 @@ main(void)
 		v_tex0 = vec2(dot(vec3(in_tex0, 1.0), u_textureU.xyz), dot(vec3(in_tex0, 1.0), u_textureV.xyz));
 
 	v_env = vec3(0.0, 0.0, 1.0);
-	if(ENV_NORMAL || ENV_TEXCOORD) {
+	if(CONSOLE_PASS) {
+		// As the console's vehicle program: a colour for the whole mesh, and the map where the camera-space
+		// normal (z into the screen) points, moved by the second coordinates; or where the light is reflected
+		// to, and only at the vertices that reflect it towards the viewer.
+		vec3 way = mat3(u_view)*normal*vec3(1.0, 1.0, -1.0);
+		v_color = vec4(u_envCombine.xxx, 0.0);
+		if(u_envCombine.y > 0.5) {
+			vec3 l = mat3(u_view)*u_specularDirection.xyz*vec3(1.0, 1.0, -1.0);
+			way = l - 2.0*dot(way, l)*way;
+			if(way.z >= 0.0)
+				v_color = vec4(0.0);
+		}
+		v_env = vec3(dot(vec4(way, 1.0), u_envU) + in_tex1.x*u_envW.x,
+			dot(vec4(way, 1.0), u_envV) + in_tex1.y*u_envW.y, 1.0);
+	} else if(ENV_NORMAL || ENV_TEXCOORD) {
 		// D3D9's camera space looks down +z.
 		vec4 coord = ENV_TEXCOORD ? vec4(in_tex1, 1.0, 1.0) :
 			vec4(mat3(u_view)*normal*vec3(1.0, 1.0, -1.0), 1.0);

@@ -35,7 +35,10 @@ enum RwvkMeshStage {
     RWVK_STAGE_MODULATE, RWVK_STAGE_MODULATE2X, RWVK_STAGE_MODULATE_ALPHA,
     RWVK_STAGE_BLEND_ALPHA, // mix(texture, map, map.a)*diffuse
     RWVK_STAGE_MODULATE_PASS, // map*diffuse alone
-    RWVK_STAGE_BUMP         // (texture*(1 - texture.a) + map*map.a)*diffuse
+    RWVK_STAGE_BUMP,        // (texture*(1 - texture.a) + map*map.a)*diffuse
+    RWVK_STAGE_CONSOLE_PASS // With both RWVK_MESH_ENV flags: the map alone, nearest, to be added; combine.x the
+                            // colour (1: 128), combine.y 1 at the reflection of the light that shines along
+                            // specularDirection, and the second coordinates come in by env.w's x and y.
 };
 
 // The std140 block at binding 0. Matrices are column major. Texture n is binding n+1.

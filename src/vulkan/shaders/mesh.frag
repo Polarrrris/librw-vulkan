@@ -83,6 +83,19 @@ main(void)
 	case 7:
 		color = env*light;
 		break;
+	case 9: {	// nearest, added: (Cs - 0)*0x7f/0x80 + Cd, and black fog
+		ivec2 size = textureSize(tex1, 0), at = ivec2(floor(v_env.xy*vec2(size)));
+		env = texelFetch(tex1, at - size*ivec2(floor(vec2(at)/vec2(size))), 0);
+#ifdef GS
+		ivec3 c = min((ivec3(env.rgb*255.0 + 0.5)*gsFloor(light.rgb*128.0)) >> 7, ivec3(255));
+		if(FOG)
+			c = gsFog(c, vec3(0.0), 1.0 - fog);
+		fragColor = vec4(vec3((c*127) >> 7)/255.0, 0.0);
+#else
+		fragColor = vec4(env.rgb*light.rgb*(FOG ? 1.0 - clamp(v_fog, 0.0, 1.0) : 1.0), 0.0);
+#endif
+		return;
+	}
 	default:
 		color = clamp((base*(1.0 - base.a) + env*env.a)*light, 0.0, 1.0);
 		break;

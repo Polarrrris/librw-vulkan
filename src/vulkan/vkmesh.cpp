@@ -62,7 +62,7 @@ VkShaderModule load(void *context, bool vertex)
 bool rwvkMeshFlagsValid(uint32_t flags)
 {
     const auto both = [flags](uint32_t pair) { return (flags & pair) == pair; };
-    if (flags & ~uint32_t(RWVK_MESH_FLAGS) || both(RWVK_MESH_SKIN) || both(RWVK_MESH_ENV) ||
+    if (flags & ~uint32_t(RWVK_MESH_FLAGS) || both(RWVK_MESH_SKIN) || (both(RWVK_MESH_ENV) && flags & RWVK_MESH_LIT) ||
         both(RWVK_MESH_COLOR_EMISSIVE | RWVK_MESH_COLOR_AMBIENT)) return false;
     return flags & RWVK_MESH_LIT ||
            !(flags & (RWVK_MESH_COLOR_EMISSIVE | RWVK_MESH_COLOR_AMBIENT | RWVK_MESH_LIGHTS));

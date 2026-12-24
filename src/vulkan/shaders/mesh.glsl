@@ -12,6 +12,8 @@ const bool MATERIAL_COLOR = (FLAGS & 0x080u) != 0u;
 const bool TEXTURE_MATRIX = (FLAGS & 0x100u) != 0u;
 const bool ENV_NORMAL     = (FLAGS & 0x200u) != 0u;
 const bool ENV_TEXCOORD   = (FLAGS & 0x400u) != 0u;
+// Both: one of the PlayStation 2's own passes over a car, stage 1 alone (RWVK_STAGE_CONSOLE_PASS)
+const bool CONSOLE_PASS   = (FLAGS & 0x600u) == 0x600u;
 const bool SPECULAR       = (FLAGS & 0x800u) != 0u;
 const bool FOUR_WEIGHTS   = (FLAGS & 0x2000u) != 0u;
 const uint LIGHTS         = (FLAGS >> 14) & 7u;
