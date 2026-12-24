@@ -21,7 +21,7 @@ layout(std140, set = 0, binding = 0) uniform Mesh {
 	mat4 u_view;
 	mat4 u_world;
 	vec4 u_ambientLight;	// w: alpha reference
-	vec4 u_emissive;
+	vec4 u_emissive;	// w: how far over 1 the light may go
 	vec4 u_ambient;
 	vec4 u_diffuse;
 	vec4 u_lightDirection[7];

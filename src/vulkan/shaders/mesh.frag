@@ -24,6 +24,8 @@ main(void)
 	vec4 base = vec4(1.0);
 #endif
 	vec4 color = base*v_color;
+	if(LIT)	// light over 1 (u_emissive.w)
+		color.rgb = min(color.rgb, 1.0);
 	if(MATERIAL_COLOR)
 		color *= u_materialColor;
 #ifdef TEX1

@@ -51,7 +51,7 @@ main(void)
 		if(SPECULAR)
 			light += u_specularDirection.w*ambient +
 				max(dot(u_specularDirection.xyz, normal), 0.0)*u_specularColor.w*u_diffuse.rgb;
-		color = vec4(clamp(light, 0.0, 1.0), u_diffuse.a);
+		color = vec4(clamp(light, 0.0, 1.0 + u_emissive.w), u_diffuse.a);
 	}
 	v_color = color;
 
