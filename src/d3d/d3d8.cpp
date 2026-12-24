@@ -17,6 +17,12 @@
 
 #define PLUGIN_ID 2
 
+#ifdef RW_VULKAN
+namespace rw { namespace gl3 {	// vkastc.cpp
+	bool vkAstcDirect(void); uint64 vkAstcHash(uint64, const void*, size_t);
+	Raster *vkAstcFromSource(uint64); void vkAstcNoteSource(uint64, Raster*, int32 depth, int32 format); } }
+#endif
+
 namespace rw {
 namespace d3d8 {
 using namespace d3d;
@@ -454,9 +460,6 @@ readAsImage(Stream *stream, int32 width, int32 height, int32 depth, int32 format
 	int32 pallen = 0;
 	uint8 *data = nil;
 
-	Image *img = Image::create(width, height, 32);
-	img->allocate();
-
 	if(format & Raster::PAL4){
 		pallen = 16;
 		stream->read8(palette, 4*32);
@@ -468,7 +471,39 @@ readAsImage(Stream *stream, int32 width, int32 height, int32 depth, int32 format
 		for(int32 i = 0; i < pallen; i++)
 			palette[i*4+3] = 0xFF;
 
+#ifdef RW_VULKAN
+	// the finished texture may be cached. That takes all levels to find out
+	uint64 source = 0;
+	if(gl3::vkAstcDirect()){
+		const uint32 start = stream->tell();
+		const int32 head[] = { width, height, depth, format, numLevels, pallen };
+		source = gl3::vkAstcHash(0x9E3779B97F4A7C15ULL, head, sizeof(head));
+		source = gl3::vkAstcHash(source, palette, pallen*4);
+		uint32 room = 0;
+		for(int i = 0; i < numLevels; i++){
+			uint32 size = stream->readU32();
+			if(size > room){
+				if(data) rwFree(data);
+				data = rwNewT(uint8, size, MEMDUR_FUNCTION | ID_IMAGE);
+				room = size;
+			}
+			stream->read8(data, size);
+			source = gl3::vkAstcHash(source, data, size);
+		}
+		if(data) rwFree(data);
+		data = nil;
+		Raster *cached = gl3::vkAstcFromSource(source);
+		if(cached)
+			return cached;
+		stream->seek(start, 0);
+	}
+#endif
+
+	Image *img = Image::create(width, height, 32);
+	img->allocate();
+
 	Raster *ras = nil;
+	int32 rasDepth = 0, rasFormat = 0;
 
 	for(int i = 0; i < numLevels; i++){
 		uint32 size = stream->readU32();
@@ -515,12 +550,18 @@ readAsImage(Stream *stream, int32 width, int32 height, int32 depth, int32 format
 			Raster::imageFindRasterFormat(img, format&7, &width, &height, &depth, &newformat);
 			newformat |= format & (Raster::MIPMAP | Raster::AUTOMIPMAP);
 			ras = Raster::create(width, height, depth, newformat);
+			rasDepth = depth;
+			rasFormat = newformat;
 			ras->lock(i, Raster::LOCKWRITE|Raster::LOCKNOFETCH);
 		}
 
 		ras->setFromImage(img);
 		ras->unlock(i);
 	}
+#ifdef RW_VULKAN
+	if(source && ras)
+		gl3::vkAstcNoteSource(source, ras, rasDepth, rasFormat);
+#endif
 
 	rwFree(data);
 	img->destroy();
