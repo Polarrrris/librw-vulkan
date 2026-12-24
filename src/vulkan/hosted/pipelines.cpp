@@ -127,6 +127,7 @@ void SetDynamicState(VkCommandBuffer cmd)
 {
     RwvkDynamic d = {};
     memcpy(d.viewport, viewport, sizeof(viewport));
+    if (!currentTarget) ToFrame(d.viewport, false);
     d.bias = state.depthBias;
     d.depthTest = state.depthTest;
     d.depthWrite = state.depthWrite;

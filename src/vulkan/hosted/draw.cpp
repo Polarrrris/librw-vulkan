@@ -170,12 +170,29 @@ void DrawMesh(const RwvkMesh *draw, uint32_t changed)
         return;
     }
     changedBlocks[skin] = false;
-    if (!PrepareDraw(*program, topology[draw->primitive - 1], strides, formats, meshBlocks[skin].descriptor)) return;
+    const VkPrimitiveTopology primitive = topology[draw->primitive - 1];
+    if (!PrepareDraw(*program, primitive, strides, formats, meshBlocks[skin].descriptor)) return;
     const RwvkStreams bindings = {RWVK_IN_COUNT, buffers, offsets};
     const bool indexed = draw->indexCount != 0;
     if (!rwvkWorldDraw(World(), Cmd(), &bindings, indexed ? source : VkBuffer(VK_NULL_HANDLE), indexed ? indices : 0, 0,
                        indexed ? draw->indexCount : draw->vertexCount, false))
         fprintf(stderr, "rwvk: rejected mesh draw\n");
+
+    // The PS2 draws the pixels that fail the alpha test too, and only leaves the depth alone. Those that passed have
+    // written theirs just now, so nearer than the depth is what they left out.
+    const RwvkRenderState before = State();
+    if (!ConsoleAlphaTest() || !(draw->flags & RWVK_MESH_ALPHA_TEST) || !before.blend || !before.depthTest ||
+        !before.depthWrite || (before.depthOp != VK_COMPARE_OP_LESS_OR_EQUAL && before.depthOp != VK_COMPARE_OP_LESS))
+        return;
+    const Program *rest = MeshProgram(draw->flags & ~uint32_t(RWVK_MESH_ALPHA_TEST));
+    if (!rest) return;
+    RwvkRenderState *state = RenderState(true);
+    state->depthWrite = false;
+    state->depthOp = VK_COMPARE_OP_LESS;
+    if (PrepareDraw(*rest, primitive, strides, formats, meshBlocks[skin].descriptor))
+        rwvkWorldDraw(World(), Cmd(), &bindings, indexed ? source : VkBuffer(VK_NULL_HANDLE), indexed ? indices : 0, 0,
+                      indexed ? draw->indexCount : draw->vertexCount, false);
+    *RenderState(true) = before;
 }
 
 void PrepareMesh(uint32_t flags) { MeshProgram(flags); }

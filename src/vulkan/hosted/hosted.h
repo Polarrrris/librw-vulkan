@@ -61,6 +61,7 @@ bool CreateStaticBuffer(VkBuffer *, const void *, VkDeviceSize, VkBufferUsageFla
 void DestroyBuffer(VkBuffer);
 Image &BackBuffer();            // Its resolve, up to date after ResolveBack.
 void ResolveBack();
+VkSampler MakeSampler(VkFilter);
 VkSampleCountFlagBits BackSamples();
 VkFormat ColorFormat();         // The back buffer's and the targets', for every pipeline.
 
@@ -73,6 +74,13 @@ void OpenTextures();
 void PrepareTextures(uint32_t slots); // Before the rendering that samples them.
 void TextureDescriptor(uint32_t slot, VkDescriptorImageInfo &);
 void SetTargetFormat(VkFormat);
+
+// picture.cpp
+void Picture(uint32_t begin);
+void EndPicture();
+Image &FrameColor();            // What the game takes for the back buffer: the picture's scene, or the back buffer.
+void ToFrame(int32_t *rect, bool corners); // From the back buffer's pixels: x, y, width, height, or two corners.
+bool ConsoleAlphaTest();
 
 // pipelines.cpp
 void InvalidateState();         // A new command buffer.

@@ -23,7 +23,7 @@ enum RwvkOp : uint32_t {
     RWVK_TEXTURE, RWVK_STATE, RWVK_SET_SAMPLER,
     RWVK_INIT_TEXTURE, RWVK_DELETE_TEXTURE, RWVK_MIP, RWVK_BORROW_MIP, RWVK_COPY_BACK,
     RWVK_CREATE_TARGET, RWVK_DELETE_TARGET, RWVK_SELECT_TARGET, RWVK_VIEWPORT, RWVK_CLEAR,
-    RWVK_PRESENT, RWVK_READBACK
+    RWVK_PRESENT, RWVK_READBACK, RWVK_PICTURE
 };
 enum RwvkSamplerKey : uint32_t { RWVK_WRAP, RWVK_FILTER, RWVK_ANISO };
 struct RwvkSampling { void *texture; RwvkSamplerKey key; uint32_t a, b; };
@@ -90,13 +90,14 @@ struct RwvkDispatch {
     void (*clear)(const RwvkClear *);
     void (*present)();
     void (*readback)(const RwvkReadback *);
+    void (*picture)(uint32_t begin); // 1: the picture begins, 0: it ends.
 };
 enum RwvkMeshChange { RWVK_MESH_BLOCK_CHANGED = 1, RWVK_MESH_BONES_CHANGED = 2 };
 #define RWVK_STREAM_API __attribute__((visibility("default")))
 extern "C" {
 // The number names the interface: a mismatched pair fails to link.
-RWVK_STREAM_API RwvkStream *rwvkStreamOpenV6(uint32_t capacity);
-static inline RwvkStream *rwvkStreamOpen(uint32_t capacity) { return rwvkStreamOpenV6(capacity); }
+RWVK_STREAM_API RwvkStream *rwvkStreamOpenV7(uint32_t capacity);
+static inline RwvkStream *rwvkStreamOpen(uint32_t capacity) { return rwvkStreamOpenV7(capacity); }
 // Consumer-only, also usable on the context thread after the worker joins.
 RWVK_STREAM_API bool rwvkStreamAdopt(RwvkStream *, RwvkOwner, void *object, RwvkDestroy destroy,
                                     void *colour = nullptr);

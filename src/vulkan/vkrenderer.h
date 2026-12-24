@@ -11,6 +11,16 @@
 
 // ---- What the game gives ----
 
+// The picture of a PlayStation 2, for what's drawn between rwvkBeginPicture and rwvkEndPicture.
+struct RwvkPs2 {
+    bool enabled;            // The back buffer then has one sample and 8 bits, and the swap no FXAA.
+    uint32_t width, height;  // What the scene is drawn at. 0: the back buffer's size.
+    bool flicker;            // Neighbouring lines blended, as the video output does.
+    bool colors16;           // A dithered 16-bit frame buffer.
+    bool hard;               // Scaled up without smoothing.
+    bool alphaTest;          // Pixels below the test's reference are drawn, and only leave the depth alone.
+    float aspect;            // The picture's shape, with black around it. 0: it fills the back buffer.
+};
 // The swap's and the back buffer's settings. Asked for on either thread.
 struct RwvkSettings {
     uint32_t width, height;       // The back buffer's, whatever the window's size is.
@@ -21,6 +31,7 @@ struct RwvkSettings {
     // frame before it. The limit in frames a second goes with it, 0 for none.
     bool paced, lag;
     int limit;
+    RwvkPs2 ps2;
 };
 enum RwvkWait { RWVK_WAIT_FLUSH, RWVK_WAIT_FINISH, RWVK_WAIT_PIPELINE };
 
@@ -153,6 +164,10 @@ RWVK_RENDERER_API void rwvkDeleteTarget(RwvkTarget *);
 RWVK_RENDERER_API RwvkTarget *rwvkSelectedTarget(); // NULL: the back buffer.
 RWVK_RENDERER_API void rwvkSelectTarget(RwvkTarget *, bool force = false);
 RWVK_RENDERER_API void rwvkSetViewport(int32_t x, int32_t y, uint32_t width, uint32_t height);
+// Around the 3D scene of a frame, with the back buffer selected: RwvkSettings' ps2 is for what's drawn between them. The
+// coordinates stay the back buffer's. The swap ends a picture that's still open. Nothing if ps2 isn't enabled.
+RWVK_RENDERER_API void rwvkBeginPicture();
+RWVK_RENDERER_API void rwvkEndPicture();
 RWVK_RENDERER_API void rwvkClear(uint32_t flags, const float color[4], float depth, int32_t stencil,
                                  const RwvkClearRect *clip = NULL);
 // RGBA rows of the selected target, from the bottom one. The render thread has caught up before and after.

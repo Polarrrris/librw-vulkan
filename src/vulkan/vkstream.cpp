@@ -34,7 +34,7 @@ struct RwvkStream {
 };
 static_assert(offsetof(RwvkMeshBlock, specularPower) == (RWVK_MESH_ROWS - 1)*16, "Mesh uniform rows");
 
-RwvkStream *rwvkStreamOpenV6(uint32_t capacity)
+RwvkStream *rwvkStreamOpenV7(uint32_t capacity)
 {
     // Keep padded record spans and header additions inside uint32_t.
     if (capacity < sizeof(Header) + 8 || capacity > INT32_MAX) return nullptr;
@@ -362,6 +362,7 @@ static uint32_t commandSize(uint32_t kind)
     case RWVK_VIEWPORT: return sizeof(RwvkViewport);
     case RWVK_CLEAR: return sizeof(RwvkClear);
     case RWVK_READBACK: return sizeof(RwvkReadback);
+    case RWVK_PICTURE:
     case RWVK_PRESENT: return sizeof(uint32_t);
     case RWVK_INIT_TEXTURE:
     case RWVK_DELETE_TEXTURE:
@@ -429,6 +430,9 @@ RwvkStreamResult rwvkStreamEnqueue(RwvkStream *s, RwvkOp op, const void *data, u
     }
     case RWVK_READBACK:
         if (!unpack<RwvkReadback>(data).pixels) return RWVK_STREAM_INVALID;
+        break;
+    case RWVK_PICTURE:
+        if (unpack<uint32_t>(data) > 1) return RWVK_STREAM_INVALID;
         break;
     case RWVK_STATE:
         if (unpack<RwvkStateChange>(data).key > RWVK_COLOR_MASK) return RWVK_STREAM_INVALID;
@@ -637,6 +641,11 @@ static bool dispatchCommand(RwvkStream *s, const RwvkDispatch &r, const unsigned
         const auto value = unpack<RwvkReadback>(src);
         r.readback(&value);
         ++stats.readbacks;
+        break;
+    }
+    case RWVK_PICTURE: {
+        if (!r.picture) return false;
+        r.picture(unpack<uint32_t>(src));
         break;
     }
     case RWVK_PRESENT: {
