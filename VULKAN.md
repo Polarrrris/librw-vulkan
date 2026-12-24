@@ -6,13 +6,16 @@ so code written for librw's GL3 backend runs on it without changes. That include
 custom pipelines and GLSL shaders made with `Shader::create`.
 
 It was written to run re3 (GTA III) on low-end ARM handhelds. On the R36S
-(RK3326, Mali-G31) it goes from about 23 fps on GLES to a locked 60 fps.
+(RK3326, Mali-G31) gameplay goes from about 24 fps on GLES to about 60 fps.
 
 ## Building
 
 ```
-cmake -DLIBRW_PLATFORM=GL3 -DLIBRW_GL3_GFXLIB=SDL2 -DLIBRW_GL3_VULKAN=ON ...
+cmake -DLIBRW_PLATFORM=GL3 -DLIBRW_GL3_GFXLIB=SDL2 -DLIBRW_GL3_VULKAN=ON -DLIBRW_INSTALL=OFF ...
 ```
+
+`LIBRW_INSTALL` is on by default when librw is built on its own, and CMake can't export the
+Vulkan build yet.
 
 `LIBRW_GL3_VULKAN` defines `RW_VULKAN`. The GL implementation files under `src/gl/`
 are then replaced by `src/vulkan/`.
@@ -75,6 +78,30 @@ without decompressing, converting and uploading it as RGBA8 first.
 doesn't have are skipped. A draw that needs a pipeline before the background thread got to
 it makes it itself.
 
+### PS2 mode
+
+Off by default. The scene is drawn into a frame buffer of the PS2's size (640x448) and scaled
+to the window, with the GS's colour math, alpha test (`FB_ONLY`: failed pixels still write
+colour, but not depth) and sample positions. Neighbouring lines are blended like the PS2's
+video output did.
+
+A game controls it with these functions in `rwgl3.h`:
+
+| Function | Effect |
+|---|---|
+| `setPS2Options`, `getPS2Options` | on/off, frame buffer size, flicker filter, 16 bit dithering, smoothing, picture shape; can change while running |
+| `setPS2Menu` | the next frames are a menu, drawn sharp at the size of the window |
+| `beginPS2Overlay` | the rest of the frame is drawn sharp on top, for the HUD |
+| `ps2FrameSize` | size of the emulated frame buffer |
+
+### Parts for other renderers
+
+`vkborrow.h`, `vkframe.h`, `vkstream.h`, `vkworker.h`, `vkmesh.h`, `vkscreen.h`, `vkpass.h`,
+`vkmaterial.h` and `vkworld.h` are for a host that has its own window and Vulkan 1.3 device:
+frames and memory, a typed command stream, a render worker thread and self-contained draws.
+[reSA](https://github.com/Polarrrris/reSA) is built on them. Here, BC textures are converted
+to ASTC 4x4 block by block on GPUs that have ASTC but not BC.
+
 ### Environment variables
 
 | Variable | Effect |
@@ -90,6 +117,14 @@ it makes it itself.
 | `RW_VK_ASTC_DIRECT=0` | always loads textures through RGBA8 |
 | `RW_VK_NO_BC=1` | as if the GPU had no BC formats. With `RW_VK_ASTC_ENCODE=1`, prepares the ASTC cache of such a device on a PC |
 | `RW_VK_WARM=0` | no background thread: recorded pipelines are created at startup, the list isn't used |
+| `RW_VK_PS2=1` | turns PS2 mode on |
+| `RW_VK_PS2_RES=WxH` | size of its frame buffer; `native` is the size of the window |
+| `RW_VK_PS2_FLICKER=0` | no blending of neighbouring lines |
+| `RW_VK_PS2_FILTER=nearest` | scales to the window without smoothing |
+| `RW_VK_PS2_16BIT=1` | dithered 16 bit frame buffer |
+
+The `RW_VK_PS2*` variables only count when the engine starts; the game can change the options
+later.
 
 ## re3
 
