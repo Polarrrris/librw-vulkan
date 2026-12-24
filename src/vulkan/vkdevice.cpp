@@ -20,8 +20,11 @@
 #include <SDL_vulkan.h>
 
 #include "rwvkimpl.h"
+#include "vkcore.h"
 
 #define PLUGIN_ID 0
+
+using namespace rwvk;
 
 namespace rw {
 namespace gl3 {
@@ -99,46 +102,13 @@ makeVideoModeList(int displayIndex)
 }
 
 /*
- * Frames, ring buffers and deferred destruction
+ * Frames, ring buffers and deferred destruction, on top of vkcore
  */
 
 enum { RING_CHUNK_SIZE = 4*1024*1024 };
 
-struct RingChunk
-{
-	VkBuffer buf;
-	VmaAllocation alloc;
-	uint8 *mapped;
-	VkDescriptorSet uboSet;	// set 0, the 4 dynamic UBOs pointing into this chunk
-};
-
-struct Garbage
-{
-	enum { BUFFER, IMAGE, SET, FRAMEBUFFER, VIEW } type;
-	VkBuffer buf;
-	VkImage img;
-	VkImageView view;
-	VmaAllocation alloc;
-	VkDescriptorSet set;
-	VkFramebuffer fb;
-};
-
-struct Frame
-{
-	VkCommandPool pool;
-	VkCommandBuffer cmd, uploadCmd;
-	VkFence fence;
-	VkSemaphore acquireSem;
-	bool submitted;		// fence will be signalled
-	std::vector<RingChunk> chunks;
-	int curChunk;
-	uint32 ringOffset;
-	std::vector<Garbage> garbage;
-};
-
-static Frame frames[VK_NUM_FRAMES];
+static Core core;
 static int curFrame;
-static int lastSubmitted = -1;
 static bool frameActive;	// curFrame waited on and reset
 static bool uploadRecording;
 static bool cmdRecording;	// main cmd begun
@@ -157,15 +127,10 @@ static bool haveSwapRect;
 static std::vector<VkRasterData*> pendingImages;
 
 // swapchain
-static VkSwapchainKHR swapchain;
 static VkFormat swapFormat;
 static VkExtent2D swapExtent;
 static int lastDrawableW, lastDrawableH;
-static uint32 numSwapImages;
-static VkImage swapImages[VK_MAX_SWAPIMAGES];
-static VkImageView swapViews[VK_MAX_SWAPIMAGES];
-static VkFramebuffer framebuffers[VK_MAX_SWAPIMAGES];
-static VkSemaphore renderSems[VK_MAX_SWAPIMAGES];
+static std::vector<VkFramebuffer> framebuffers;	// one per image
 static uint32 curImage;
 static VkFormat depthFormat;
 static VkImageAspectFlags
@@ -229,51 +194,14 @@ static VkPipelineLayout outputLayout;
 static VkSampler outputSampler;
 static bool outputDone;		// the final pass is recorded: the frame is in the swapchain image
 
-static void
-freeGarbage(Frame *f)
-{
-	for(Garbage &g : f->garbage){
-		switch(g.type){
-		case Garbage::BUFFER:
-			vmaDestroyBuffer(vkGlobals.allocator, g.buf, g.alloc);
-			break;
-		case Garbage::IMAGE:
-			if(g.view) vkDestroyImageView(vkGlobals.device, g.view, nil);
-			vmaDestroyImage(vkGlobals.allocator, g.img, g.alloc);
-			break;
-		case Garbage::SET:
-			vkFreeDescriptorSets(vkGlobals.device, vkGlobals.descPool, 1, &g.set);
-			break;
-		case Garbage::FRAMEBUFFER:
-			vkDestroyFramebuffer(vkGlobals.device, g.fb, nil);
-			break;
-		case Garbage::VIEW:
-			vkDestroyImageView(vkGlobals.device, g.view, nil);
-			break;
-		}
-	}
-	f->garbage.clear();
-}
-
-// Garbage must outlive every frame that may have used it:
-// attach it to the frame being recorded, or else the last submitted one.
-static Frame*
-garbageFrame(void)
-{
-	if(frameActive || lastSubmitted < 0)
-		return &frames[curFrame];
-	return &frames[lastSubmitted];
-}
-
 void
 vkDeferDestroyBuffer(VkBuffer buf, VmaAllocation alloc)
 {
 	if(buf == VK_NULL_HANDLE) return;
 	Garbage g = {};
-	g.type = Garbage::BUFFER;
 	g.buf = buf;
 	g.alloc = alloc;
-	garbageFrame()->garbage.push_back(g);
+	core.discard(g);
 }
 
 void
@@ -281,11 +209,10 @@ vkDeferDestroyImage(VkImage img, VkImageView view, VmaAllocation alloc)
 {
 	if(img == VK_NULL_HANDLE) return;
 	Garbage g = {};
-	g.type = Garbage::IMAGE;
 	g.img = img;
-	g.view = view;
+	g.views[0] = view;
 	g.alloc = alloc;
-	garbageFrame()->garbage.push_back(g);
+	core.discard(g);
 }
 
 void
@@ -293,9 +220,8 @@ vkDeferDestroyFramebuffer(VkFramebuffer fb)
 {
 	if(fb == VK_NULL_HANDLE) return;
 	Garbage g = {};
-	g.type = Garbage::FRAMEBUFFER;
 	g.fb = fb;
-	garbageFrame()->garbage.push_back(g);
+	core.discard(g);
 }
 
 void
@@ -303,9 +229,8 @@ vkDeferDestroyView(VkImageView view)
 {
 	if(view == VK_NULL_HANDLE) return;
 	Garbage g = {};
-	g.type = Garbage::VIEW;
-	g.view = view;
-	garbageFrame()->garbage.push_back(g);
+	g.views[0] = view;
+	core.discard(g);
 }
 
 void
@@ -313,14 +238,21 @@ vkDeferFreeSet(VkDescriptorSet set)
 {
 	if(set == VK_NULL_HANDLE) return;
 	Garbage g = {};
-	g.type = Garbage::SET;
 	g.set = set;
-	garbageFrame()->garbage.push_back(g);
+	g.pool = vkGlobals.descPool;
+	core.discard(g);
 }
 
+// set 0 of a ring buffer chunk, the dynamic UBOs pointing into it
 static void
-uboSetWrite(RingChunk *c)
+makeUboSet(RingChunk *c)
 {
+	VkDescriptorSetAllocateInfo dai = {};
+	dai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+	dai.descriptorPool = vkGlobals.descPool;
+	dai.descriptorSetCount = 1;
+	dai.pSetLayouts = &vkGlobals.uboSetLayout;
+	VKCHECK(vkAllocateDescriptorSets(vkGlobals.device, &dai, &c->set));
 	static const uint32 sizes[UB_NUM_BINDINGS] = {
 		sizeof(UniformScene), sizeof(UniformObject),
 		sizeof(UniformDraw), sizeof(UniformBones), VK_GENERIC_UBO_RANGE
@@ -328,44 +260,18 @@ uboSetWrite(RingChunk *c)
 	VkDescriptorBufferInfo bi[UB_NUM_BINDINGS];
 	VkWriteDescriptorSet w[UB_NUM_BINDINGS];
 	for(int i = 0; i < UB_NUM_BINDINGS; i++){
-		bi[i].buffer = c->buf;
+		bi[i].buffer = c->mem.buf;
 		bi[i].offset = 0;
 		bi[i].range = sizes[i];
 		w[i] = {};
 		w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-		w[i].dstSet = c->uboSet;
+		w[i].dstSet = c->set;
 		w[i].dstBinding = i;
 		w[i].descriptorCount = 1;
 		w[i].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
 		w[i].pBufferInfo = &bi[i];
 	}
 	vkUpdateDescriptorSets(vkGlobals.device, UB_NUM_BINDINGS, w, 0, nil);
-}
-
-static void
-addRingChunk(Frame *f)
-{
-	RingChunk c;
-	VkBufferCreateInfo bci = {};
-	bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-	bci.size = RING_CHUNK_SIZE;
-	bci.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
-		VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
-	VmaAllocationCreateInfo aci = {};
-	aci.usage = VMA_MEMORY_USAGE_AUTO;
-	aci.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
-	VmaAllocationInfo ai;
-	VKCHECK(vmaCreateBuffer(vkGlobals.allocator, &bci, &aci, &c.buf, &c.alloc, &ai));
-	c.mapped = (uint8*)ai.pMappedData;
-
-	VkDescriptorSetAllocateInfo dai = {};
-	dai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-	dai.descriptorPool = vkGlobals.descPool;
-	dai.descriptorSetCount = 1;
-	dai.pSetLayouts = &vkGlobals.uboSetLayout;
-	VKCHECK(vkAllocateDescriptorSets(vkGlobals.device, &dai, &c.uboSet));
-	uboSetWrite(&c);
-	f->chunks.push_back(c);
 }
 
 static void changeSceneMode(void);
@@ -378,17 +284,9 @@ beginFrameSlot(void)
 	if(ps2Changed)
 		changeSceneMode();
 	scene = &scenes[sceneMode && ps2Menu];
-	Frame *f = &frames[curFrame];
-	if(f->submitted){
-		VKCHECK(vkWaitForFences(vkGlobals.device, 1, &f->fence, VK_TRUE, UINT64_MAX));
-		f->submitted = false;
-	}
-	freeGarbage(f);
-	VKCHECK(vkResetCommandPool(vkGlobals.device, f->pool, 0));
-	f->curChunk = 0;
-	f->ringOffset = 0;
-	if(f->chunks.empty())
-		addRingChunk(f);
+	VKCHECK(core.begin(curFrame));
+	if(core.frame->chunks.empty())
+		VKCHECK(core.addChunk(core.chunkSize));	// for vkCurrentUboSet
 	frameActive = true;
 	uploadRecording = false;
 	cmdRecording = false;
@@ -402,20 +300,11 @@ beginFrameSlot(void)
 }
 
 static void
-beginCmd(VkCommandBuffer cmd)
-{
-	VkCommandBufferBeginInfo bi = {};
-	bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-	bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-	VKCHECK(vkBeginCommandBuffer(cmd, &bi));
-}
-
-static void
 ensureCmd(void)
 {
 	beginFrameSlot();
 	if(!cmdRecording){
-		beginCmd(frames[curFrame].cmd);
+		VKCHECK(core.beginCmd(core.frame->cmd));
 		cmdRecording = true;
 	}
 }
@@ -424,9 +313,9 @@ VkCommandBuffer
 vkGetUploadCmd(void)
 {
 	beginFrameSlot();
-	Frame *f = &frames[curFrame];
+	CoreFrame *f = core.frame;
 	if(!uploadRecording){
-		beginCmd(f->uploadCmd);
+		VKCHECK(core.beginCmd(f->uploadCmd));
 		uploadRecording = true;
 	}
 	return f->uploadCmd;
@@ -435,38 +324,29 @@ vkGetUploadCmd(void)
 VkCommandBuffer
 vkGetDrawCmd(void)
 {
-	return frames[curFrame].cmd;
+	return core.frame->cmd;
 }
 
 void*
 vkRingAlloc(uint32 size, uint32 align, VkBuffer *buf, VkDeviceSize *offset, uint32 reserve)
 {
 	beginFrameSlot();
-	Frame *f = &frames[curFrame];
-	assert(size <= RING_CHUNK_SIZE);
-	// reserve: the space a descriptor's range covers from here on
-	uint32 need = reserve > size ? reserve : size;
-	uint32 off = (f->ringOffset + align-1) & ~(align-1);
-	if(off + need > RING_CHUNK_SIZE){
-		// next chunk. this needs a rebind of set 0 since it points to the buffer
-		f->curChunk++;
-		if(f->curChunk >= (int)f->chunks.size())
-			addRingChunk(f);
-		off = 0;
+	size_t chunk = core.frame->curChunk;
+	RingSlice s;
+	VKCHECK(core.slice(size, align, reserve, &s));
+	if(core.frame->curChunk != chunk)
+		// this needs a rebind of set 0 since it points to the buffer
 		for(int i = 0; i < UB_NUM; i++) uniformDirty[i] = true;
-	}
-	f->ringOffset = off + size;
-	RingChunk *c = &f->chunks[f->curChunk];
-	*buf = c->buf;
-	*offset = off;
-	return c->mapped + off;
+	*buf = s.buf;
+	*offset = s.offset;
+	return s.mapped;
 }
 
 VkDescriptorSet
 vkCurrentUboSet(void)
 {
-	Frame *f = &frames[curFrame];
-	return f->chunks[f->curChunk].uboSet;
+	CoreFrame *f = core.frame;
+	return f->chunks[f->curChunk].set;
 }
 
 /*
@@ -545,7 +425,7 @@ static void
 endPass(bool final)
 {
 	if(!passActive) return;
-	VkCommandBuffer cmd = frames[curFrame].cmd;
+	VkCommandBuffer cmd = core.frame->cmd;
 	vkCmdEndRenderPass(cmd);
 	if(passTarget)
 		finishTarget(cmd, passTarget);
@@ -562,7 +442,7 @@ endPass(bool final)
 static void
 submitCmds(bool endOfFrame, bool present)
 {
-	Frame *f = &frames[curFrame];
+	CoreFrame *f = core.frame;
 	VkCommandBuffer cmds[2];
 	uint32 numCmds = 0;
 
@@ -581,36 +461,16 @@ submitCmds(bool endOfFrame, bool present)
 	}
 
 	bool doPresent = endOfFrame && present && swapAcquired;
-	VkSubmitInfo si = {};
-	si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-	si.commandBufferCount = numCmds;
-	si.pCommandBuffers = cmds;
-	VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
-	if(swapAcquired && !acquireWaited){
-		si.waitSemaphoreCount = 1;
-		si.pWaitSemaphores = &f->acquireSem;
-		si.pWaitDstStageMask = &waitStage;
-		acquireWaited = true;
-	}
-	if(doPresent){
-		si.signalSemaphoreCount = 1;
-		si.pSignalSemaphores = &renderSems[curImage];
-	}
-	VKCHECK(vkResetFences(vkGlobals.device, 1, &f->fence));
-	VKCHECK(vkQueueSubmit(vkGlobals.queue, 1, &si, f->fence));
-	f->submitted = true;
+	bool acquired = swapAcquired && !acquireWaited;
+	acquireWaited |= acquired;
+	VKCHECK(core.submit(cmds, numCmds,
+		acquired ? VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT : 0,
+		doPresent ? core.display.ready[curImage] : VK_NULL_HANDLE));
 
 	if(doPresent){
 		breakLastFrame = breakThisFrame;
 		breakThisFrame = false;
-		VkPresentInfoKHR pi = {};
-		pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
-		pi.waitSemaphoreCount = 1;
-		pi.pWaitSemaphores = &renderSems[curImage];
-		pi.swapchainCount = 1;
-		pi.pSwapchains = &swapchain;
-		pi.pImageIndices = &curImage;
-		VkResult r = vkQueuePresentKHR(vkGlobals.queue, &pi);
+		VkResult r = core.present(curImage, nil);
 		if(r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR)
 			swapchainBroken = true;
 		else if(r != VK_SUCCESS)
@@ -619,11 +479,9 @@ submitCmds(bool endOfFrame, bool present)
 
 	if(endOfFrame){
 		frameActive = false;
-		lastSubmitted = curFrame;
 		curFrame = (curFrame+1) % VK_NUM_FRAMES;
 	}else{
-		VKCHECK(vkWaitForFences(vkGlobals.device, 1, &f->fence, VK_TRUE, UINT64_MAX));
-		f->submitted = false;
+		VKCHECK(core.wait(f));
 	}
 }
 
@@ -652,7 +510,7 @@ vkGetTransferCmd(bool *isMain)
 	if(cmdRecording){
 		endPass(false);
 		*isMain = true;
-		return frames[curFrame].cmd;
+		return core.frame->cmd;
 	}
 	*isMain = false;
 	return vkGetUploadCmd();
@@ -679,11 +537,9 @@ pictureRect(void)
 static void
 destroySwapchainResources(void)
 {
-	for(uint32 i = 0; i < numSwapImages; i++){
-		vkDestroyFramebuffer(vkGlobals.device, framebuffers[i], nil);
-		vkDestroyImageView(vkGlobals.device, swapViews[i], nil);
-		vkDestroySemaphore(vkGlobals.device, renderSems[i], nil);
-	}
+	for(VkFramebuffer fb : framebuffers)
+		vkDestroyFramebuffer(vkGlobals.device, fb, nil);
+	framebuffers.clear();
 	for(Scene &sc : scenes)
 		if(sc.view){
 			vkDestroyFramebuffer(vkGlobals.device, sc.fb, nil);
@@ -739,11 +595,9 @@ createSwapchain(void)
 	uint32 numImages = caps.minImageCount + 1;
 	if(numImages < 3) numImages = 3;
 	if(caps.maxImageCount && numImages > caps.maxImageCount) numImages = caps.maxImageCount;
-	if(numImages > VK_MAX_SWAPIMAGES) numImages = VK_MAX_SWAPIMAGES;
 
-	VkSwapchainKHR old = swapchain;
 	// Keep the old resources intact until the surface has a usable extent.
-	if(old){
+	if(core.display.chain){
 		VKCHECK(vkDeviceWaitIdle(vkGlobals.device));
 		destroySwapchainResources();
 	}
@@ -775,10 +629,7 @@ createSwapchain(void)
 		VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR : VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
 	sci.presentMode = choosePresentMode(wantVsync);
 	sci.clipped = VK_TRUE;
-	sci.oldSwapchain = old;
-	VKCHECK(vkCreateSwapchainKHR(vkGlobals.device, &sci, nil, &swapchain));
-	if(old)
-		vkDestroySwapchainKHR(vkGlobals.device, old, nil);
+	VKCHECK(core.createDisplay(&sci));
 	haveVsync = wantVsync;
 	swapExtent = ext;
 	scenes[0].extent = scenes[1].extent = sceneMode ? pictureRect().extent : ext;
@@ -789,11 +640,6 @@ createSwapchain(void)
 	haveSwapRect = false;
 	if(getenv("RW_VK_TRACE_SIZE"))
 		fprintf(stderr, "Vulkan drawable %dx%d, swapchain %ux%u\n", w, h, ext.width, ext.height);
-
-	numSwapImages = 0;
-	vkGetSwapchainImagesKHR(vkGlobals.device, swapchain, &numSwapImages, nil);
-	if(numSwapImages > VK_MAX_SWAPIMAGES) numSwapImages = VK_MAX_SWAPIMAGES;
-	vkGetSwapchainImagesKHR(vkGlobals.device, swapchain, &numSwapImages, swapImages);
 
 	// depth
 	VkImageCreateInfo ici = {};
@@ -863,16 +709,11 @@ createSwapchain(void)
 		canCopyFb = !!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT);
 	}
 
-	for(uint32 i = 0; i < numSwapImages; i++){
-		vci.image = swapImages[i];
-		vci.format = swapFormat;
-		vci.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
-		VKCHECK(vkCreateImageView(vkGlobals.device, &vci, nil, &swapViews[i]));
-
-		VkImageView atts[3] = { swapViews[i], depthView, VK_NULL_HANDLE };
+	for(VkImageView view : core.display.views){
+		VkImageView atts[3] = { view, depthView, VK_NULL_HANDLE };
 		if(msaaView){
 			atts[0] = msaaView;
-			atts[2] = swapViews[i];
+			atts[2] = view;
 		}
 		VkFramebufferCreateInfo fci = {};
 		fci.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
@@ -882,11 +723,9 @@ createSwapchain(void)
 		fci.width = ext.width;
 		fci.height = ext.height;
 		fci.layers = 1;
-		VKCHECK(vkCreateFramebuffer(vkGlobals.device, &fci, nil, &framebuffers[i]));
-
-		VkSemaphoreCreateInfo sci2 = {};
-		sci2.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
-		VKCHECK(vkCreateSemaphore(vkGlobals.device, &sci2, nil, &renderSems[i]));
+		VkFramebuffer fb;
+		VKCHECK(vkCreateFramebuffer(vkGlobals.device, &fci, nil, &fb));
+		framebuffers.push_back(fb);
 	}
 	swapchainBroken = false;
 	return true;
@@ -1138,7 +977,6 @@ ps2FrameSize(int32 *width, int32 *height)
 static bool
 acquireImage(void)
 {
-	Frame *f = &frames[curFrame];
 	// Wayland can keep presenting an old-sized buffer without OUT_OF_DATE.
 	int w = 0, h = 0;
 	SDL_Vulkan_GetDrawableSize(win.window, &w, &h);
@@ -1149,7 +987,7 @@ acquireImage(void)
 			return false;
 	VkResult r;
 	for(;;){
-		r = vkAcquireNextImageKHR(vkGlobals.device, swapchain, UINT64_MAX, f->acquireSem, VK_NULL_HANDLE, &curImage);
+		r = core.acquire(&curImage);
 		if(r == VK_ERROR_OUT_OF_DATE_KHR){
 			if(!recreateSwapchain())
 				return false;
@@ -1332,7 +1170,7 @@ vkBeginRendering(void)
 			return false;
 	ensureCmd();
 	endPass(false);
-	VkCommandBuffer cmd = frames[curFrame].cmd;
+	VkCommandBuffer cmd = core.frame->cmd;
 
 	VkClearValue clear[3];
 	clear[0].color = { { 0.0f, 0.0f, 0.0f, 1.0f } };
@@ -1509,7 +1347,7 @@ clearCameraPass(Camera *cam, RGBA *col, uint32 mode)
 	cr.rect.extent = { (uint32)r.w, (uint32)r.h };
 	cr.baseArrayLayer = 0;
 	cr.layerCount = 1;
-	vkCmdClearAttachments(frames[curFrame].cmd, n, ca, 1, &cr);
+	vkCmdClearAttachments(core.frame->cmd, n, ca, 1, &cr);
 }
 
 // debugging: RW_VK_DUMP=n,m,... writes the framebuffer of those frames to vkdump-n.ppm
@@ -1602,7 +1440,7 @@ recordOutput(void)
 		return;
 	ensureCmd();
 	endPass(true);
-	VkCommandBuffer cmd = frames[curFrame].cmd;
+	VkCommandBuffer cmd = core.frame->cmd;
 
 	beginSceneRead(cmd);
 
@@ -1638,7 +1476,7 @@ beginPS2Overlay(void)
 		return;
 	ensureCmd();
 	endPass(true);
-	VkCommandBuffer cmd = frames[curFrame].cmd;
+	VkCommandBuffer cmd = core.frame->cmd;
 	beginSceneRead(cmd);
 
 	Scene *from = scene;
@@ -1683,7 +1521,7 @@ showRaster(Raster *raster, uint32 flags)
 static VkImage
 readImage(void)
 {
-	return sceneMode && !outputDone ? scene->image : swapImages[curImage];
+	return sceneMode && !outputDone ? scene->image : core.display.images[curImage];
 }
 
 static VkImageLayout
@@ -1702,7 +1540,7 @@ beginSwapRead(VkCommandBuffer *pcmd)
 	}
 	ensureCmd();
 	endPass(false);
-	VkCommandBuffer cmd = frames[curFrame].cmd;
+	VkCommandBuffer cmd = core.frame->cmd;
 	VkImageMemoryBarrier b = {};
 	b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
 	b.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
@@ -2032,12 +1870,10 @@ startVulkan(void)
 	VKCHECK(vkCreateDevice(vkGlobals.physDevice, &dci, nil, &vkGlobals.device));
 	vkGetDeviceQueue(vkGlobals.device, vkGlobals.queueFamily, 0, &vkGlobals.queue);
 
-	VmaAllocatorCreateInfo aci = {};
-	aci.vulkanApiVersion = VK_API_VERSION_1_1;
-	aci.physicalDevice = vkGlobals.physDevice;
-	aci.device = vkGlobals.device;
-	aci.instance = vkGlobals.instance;
-	VKCHECK(vmaCreateAllocator(&aci, &vkGlobals.allocator));
+	VKCHECK(core.open(vkGlobals.instance, vkGlobals.physDevice, vkGlobals.device, vkGlobals.queue,
+		vkGlobals.queueFamily, VK_API_VERSION_1_1, VK_NUM_FRAMES, RING_CHUNK_SIZE));
+	core.chunkMade = makeUboSet;
+	vkGlobals.allocator = core.allocator;
 
 	// formats
 	uint32 nf = 0;
@@ -2090,31 +1926,7 @@ startVulkan(void)
 	}
 	chooseSceneMode();
 
-	// frames
-	for(int i = 0; i < VK_NUM_FRAMES; i++){
-		Frame *f = &frames[i];
-		VkCommandPoolCreateInfo pci = {};
-		pci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
-		pci.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT | VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
-		pci.queueFamilyIndex = vkGlobals.queueFamily;
-		VKCHECK(vkCreateCommandPool(vkGlobals.device, &pci, nil, &f->pool));
-		VkCommandBufferAllocateInfo cai = {};
-		cai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-		cai.commandPool = f->pool;
-		cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-		cai.commandBufferCount = 1;
-		VKCHECK(vkAllocateCommandBuffers(vkGlobals.device, &cai, &f->cmd));
-		VKCHECK(vkAllocateCommandBuffers(vkGlobals.device, &cai, &f->uploadCmd));
-		VkFenceCreateInfo fci = {};
-		fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-		VKCHECK(vkCreateFence(vkGlobals.device, &fci, nil, &f->fence));
-		VkSemaphoreCreateInfo sci = {};
-		sci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
-		VKCHECK(vkCreateSemaphore(vkGlobals.device, &sci, nil, &f->acquireSem));
-		f->submitted = false;
-	}
 	curFrame = 0;
-	lastSubmitted = -1;
 	frameActive = false;
 
 	if(!createSwapchain()){
@@ -2322,13 +2134,13 @@ termVulkan(void)
 	VKCHECK(vkDeviceWaitIdle(vkGlobals.device));
 	vkSavePipelineState();
 	vkAstcShutdown();
-	for(int i = 0; i < VK_NUM_FRAMES; i++)
-		freeGarbage(&frames[i]);
+	for(CoreFrame &f : core.frames)
+		core.freeGarbage(&f);
 	closeIm3D();
 	closeIm2D();
 	vkDestroyWhiteTexture();
-	for(int i = 0; i < VK_NUM_FRAMES; i++)
-		freeGarbage(&frames[i]);
+	for(CoreFrame &f : core.frames)
+		core.freeGarbage(&f);
 	destroyOutput();
 	vkDestroyPipelines();
 	vkDestroyShaders();
@@ -2342,25 +2154,14 @@ stopVulkan(void)
 {
 	VkDevice dev = vkGlobals.device;
 	destroySwapchainResources();
-	vkDestroySwapchainKHR(dev, swapchain, nil);
-	swapchain = VK_NULL_HANDLE;
-	for(int i = 0; i < VK_NUM_FRAMES; i++){
-		Frame *f = &frames[i];
-		for(RingChunk &c : f->chunks)
-			vmaDestroyBuffer(vkGlobals.allocator, c.buf, c.alloc);
-		f->chunks.clear();
-		vkDestroyFence(dev, f->fence, nil);
-		vkDestroySemaphore(dev, f->acquireSem, nil);
-		vkDestroyCommandPool(dev, f->pool, nil);
-	}
 	vmaDestroyBuffer(vkGlobals.allocator, vkGlobals.dummyVbuf, vkGlobals.dummyValloc);
+	core.close();
 	vkDestroyPipelineCache(dev, vkGlobals.pipeCache, nil);
 	vkDestroyDescriptorPool(dev, vkGlobals.descPool, nil);
 	vkDestroyPipelineLayout(dev, vkGlobals.pipeLayout, nil);
 	vkDestroyDescriptorSetLayout(dev, vkGlobals.texSetLayout, nil);
 	vkDestroyDescriptorSetLayout(dev, vkGlobals.uboSetLayout, nil);
 	destroyRenderPasses();
-	vmaDestroyAllocator(vkGlobals.allocator);
 	vkDestroyDevice(dev, nil);
 	vkDestroySurfaceKHR(vkGlobals.instance, vkGlobals.surface, nil);
 	vkDestroyInstance(vkGlobals.instance, nil);

@@ -16,7 +16,6 @@ namespace gl3 {
 
 enum {
 	VK_NUM_FRAMES = 2,	// frames in flight
-	VK_MAX_SWAPIMAGES = 8,
 };
 
 // Vertex attribute: AttribDesc::type holds a VkFormat in this backend

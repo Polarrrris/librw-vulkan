@@ -71,6 +71,11 @@ written more than once are left as RGBA8.
 a hash of its data as stored there. Such a texture is then loaded from the pack directly,
 without decompressing, converting and uploading it as RGBA8 first.
 
+### Shared core
+`vkcore.h` is the layer below the drawing: memory, frames in flight, the per-frame ring buffer,
+deferred destruction, submission and the swapchain. It knows no engine or window. Both `vkdevice.cpp`
+(librw's own backend) and `vkframe.cpp` (hosts with their own renderer) are built on it.
+
 ### Pipelines
 
 `src/vulkan/vkpipelist.inc` lists pipelines recorded in earlier runs of the games

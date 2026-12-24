@@ -160,6 +160,8 @@ if(LIBRW_PLATFORM_GL3 AND LIBRW_GL3_VULKAN)
         PROPERTIES HEADER_FILE_ONLY TRUE)
     target_sources(librw PRIVATE
         vulkan/rwvkimpl.h
+        vulkan/vkcore.cpp
+        vulkan/vkcore.h
         vulkan/vkdevice.cpp
         vulkan/vkdraw.cpp
         vulkan/vkhost.cpp

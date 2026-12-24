@@ -1,19 +1,11 @@
 #include "vkframe.h"
+#include "vkcore.h"
 #include "vkpass.h"
 #include <cstring>
 #include <cmath>
-#ifdef __clang__
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wnullability-extension"
-#endif
-#include "vk_mem_alloc.h"
-#ifdef __clang__
-#pragma clang diagnostic pop
-#endif
 #include <algorithm>
 #include <map>
 #include <new>
-#include <utility>
 #include <vector>
 
 namespace {
@@ -29,140 +21,81 @@ struct Image {
     uint32_t levels, written;
     uint64_t id, batch;
     ImageRef depth, multisample;
-    bool target, retired;
+    bool target;
 };
-struct Chunk {
-    RwvkSlice storage;
-    VkDeviceSize capacity;
-};
-struct Display {
-    VkSwapchainKHR chain = VK_NULL_HANDLE;
-    VkExtent2D extent = {};
-    std::vector<VkImage> images;
-    std::vector<VkImageView> views;
-    std::vector<VkSemaphore> ready;
-    uint32_t acquired = UINT32_MAX;
-    bool submitted = false;
-
-    void clear(VkDevice device) {
-        for (auto v : views) vkDestroyImageView(device, v, nullptr);
-        for (auto s : ready) vkDestroySemaphore(device, s, nullptr);
-        if (chain) vkDestroySwapchainKHR(device, chain, nullptr);
-        chain = VK_NULL_HANDLE;
-        images.clear();
-        views.clear();
-        ready.clear();
-    }
-};
-struct Frame {
-    RwvkSlot handles = {};
-    std::vector<Chunk> chunks;
-    std::vector<VkImageMemoryBarrier> transitions;
-    std::vector<VkBuffer> deadBuffers;
-    std::vector<VkImage> deadImages;
-    size_t chunk = 0;
-    VkDeviceSize used = 0;
-    bool submitted = false, uploading = false;
-};
-VkResult start(VkCommandBuffer cmd)
-{
-    VkResult r = vkResetCommandBuffer(cmd, 0);
-    if (r != VK_SUCCESS) return r;
-    VkCommandBufferBeginInfo info = {};
-    info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-    info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    return vkBeginCommandBuffer(cmd, &info);
-}
 }
 
 struct RwvkGpu {
-    VkDevice device;
-    VkQueue queue;
-    VkCommandPool pool;
+    rwvk::Core core;
     VkDescriptorSetLayout setLayout;
     VkPipelineLayout layout;
-    Display display;
-    VmaAllocator allocator;
     RwvkGpuStats stats;
-    std::vector<Frame> slots;
     std::map<VkBuffer, VmaAllocation> buffers;
     std::map<VkImage, Image> images;
     std::map<uint64_t, VkSampler> samplers;
     std::vector<VkPipeline> passes;
-    // Remains the last submitted slot between frames, not the next free slot.
-    Frame *active;
     VkDeviceSize uniformAlignment;
     uint32_t uniformLimit, frame;
     uint64_t uploadBatch;
-    bool recording;
+    std::vector<VkImageMemoryBarrier> transitions;
+    uint32_t acquired;  // swapchain image, or UINT32_MAX
+    bool presentable;   // it is drawn and submitted
+    bool recording, uploading;
 
     const Image *live(VkImage handle) const {
         auto it = images.find(handle);
-        return it == images.end() || it->second.retired ? nullptr : &it->second;
+        return it == images.end() ? nullptr : &it->second;
     }
     const Image *resolve(ImageRef ref) const {
         const Image *i = ref.handle ? live(ref.handle) : nullptr;
         return i && i->id == ref.id ? i : nullptr;
     }
 
-    void destroy(VkBuffer b) {
+    // Handles leave the maps at once; what they stand for goes when the GPU is done with it.
+    void release(VkBuffer b, bool completed) {
         auto it = buffers.find(b);
         if (it == buffers.end()) return;
-        vmaDestroyBuffer(allocator, b, it->second);
+        rwvk::Garbage dead = {};
+        dead.buf = b;
+        dead.alloc = it->second;
         buffers.erase(it);
-        ++stats.freedBuffers;
+        completed ? core.destroy(dead) : core.discard(dead);
     }
-    void destroy(VkImage i) {
+    void release(VkImage i) {
         auto it = images.find(i);
         if (it == images.end()) return;
-        auto &image = it->second;
-        if (image.handles.attachment) vkDestroyImageView(device, image.handles.attachment, nullptr);
-        vkDestroyImageView(device, image.handles.sampled, nullptr);
-        vmaDestroyImage(allocator, i, image.memory);
+        const auto &image = it->second;
+        rwvk::Garbage dead = {};
+        dead.img = i;
+        dead.alloc = image.memory;
+        dead.views[0] = image.handles.sampled;
+        dead.views[1] = image.handles.attachment;
         images.erase(it);
-        ++stats.freedImages;
-    }
-    VkResult complete(Frame &f) {
-        if (f.submitted) {
-            VkResult r = vkWaitForFences(device, 1, &f.handles.fence, VK_TRUE, UINT64_MAX);
-            if (r != VK_SUCCESS) return r;
-            r = vkResetFences(device, 1, &f.handles.fence);
-            if (r != VK_SUCCESS) return r;
-            f.submitted = false;
-            ++stats.waits;
-        }
-        for (auto b : f.deadBuffers) destroy(b);
-        for (auto i : f.deadImages) destroy(i);
-        f.deadBuffers.clear();
-        f.deadImages.clear();
-        return VK_SUCCESS;
+        core.discard(dead);
     }
 };
 
-VkDevice rwvkGpuDevice(const RwvkGpu *g) { return g ? g->device : VK_NULL_HANDLE; }
+VkDevice rwvkGpuDevice(const RwvkGpu *g) { return g ? g->core.device : VK_NULL_HANDLE; }
 
 void rwvkGpuCounters(const RwvkGpu *g, RwvkGpuStats *stats)
 {
-    if (g && stats) *stats = g->stats;
+    if (!g || !stats) return;
+    *stats = g->stats;
+    stats->freedBuffers = g->core.freedBuffers;
+    stats->freedImages = g->core.freedImages;
 }
 
 void rwvkGpuClose(RwvkGpu *g, RwvkGpuStats *stats)
 {
     if (!g) return;
-    if (g->pool) vkDestroyCommandPool(g->device, g->pool, nullptr);
-    for (auto &f : g->slots) {
-        if (f.handles.fence) vkDestroyFence(g->device, f.handles.fence, nullptr);
-        if (f.handles.acquire) vkDestroySemaphore(g->device, f.handles.acquire, nullptr);
-    }
-    for (auto p : g->passes) vkDestroyPipeline(g->device, p, nullptr);
-    if (g->layout) vkDestroyPipelineLayout(g->device, g->layout, nullptr);
-    if (g->setLayout) vkDestroyDescriptorSetLayout(g->device, g->setLayout, nullptr);
-    g->display.clear(g->device);
-    for (auto &s : g->samplers) vkDestroySampler(g->device, s.second, nullptr);
-    while (!g->images.empty()) g->destroy(g->images.begin()->first);
-    while (!g->buffers.empty()) g->destroy(g->buffers.begin()->first);
-    if (g->allocator) vmaDestroyAllocator(g->allocator);
-    if (stats) *stats = g->stats;
+    for (auto p : g->passes) vkDestroyPipeline(g->core.device, p, nullptr);
+    if (g->layout) vkDestroyPipelineLayout(g->core.device, g->layout, nullptr);
+    if (g->setLayout) vkDestroyDescriptorSetLayout(g->core.device, g->setLayout, nullptr);
+    for (auto &s : g->samplers) vkDestroySampler(g->core.device, s.second, nullptr);
+    while (!g->images.empty()) g->release(g->images.begin()->first);
+    while (!g->buffers.empty()) g->release(g->buffers.begin()->first, false);
+    g->core.close();
+    rwvkGpuCounters(g, stats);
     delete g;
 }
 
@@ -175,59 +108,21 @@ VkResult rwvkGpuOpen(VkInstance instance, VkPhysicalDevice physical, VkDevice de
         return VK_ERROR_INITIALIZATION_FAILED;
     auto *g = new(std::nothrow) RwvkGpu();
     if (!g) return VK_ERROR_OUT_OF_HOST_MEMORY;
-    g->device = device;
-    g->queue = queue;
+    g->core.device = device;
+    g->acquired = UINT32_MAX;
     VkPhysicalDeviceProperties properties;
     vkGetPhysicalDeviceProperties(physical, &properties);
     g->uniformAlignment = properties.limits.minUniformBufferOffsetAlignment;
     g->uniformLimit = properties.limits.maxUniformBufferRange;
-    VmaAllocatorCreateInfo ai = {};
-    ai.instance = instance;
-    ai.physicalDevice = physical;
-    ai.device = device;
-    ai.vulkanApiVersion = VK_API_VERSION_1_3;
-    VmaAllocator allocator;
-    VkResult r = vmaCreateAllocator(&ai, &allocator);
-    if (r == VK_SUCCESS) g->allocator = allocator;
-    VkCommandPoolCreateInfo pi = {};
-    pi.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
-    pi.queueFamilyIndex = family;
-    pi.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
-    if (r == VK_SUCCESS) {
-        VkCommandPool pool;
-        r = vkCreateCommandPool(device, &pi, nullptr, &pool);
-        if (r == VK_SUCCESS) g->pool = pool;
-    }
-    g->slots.resize(count);
-    for (auto &f : g->slots) {
-        if (r != VK_SUCCESS) break;
-        VkCommandBufferAllocateInfo ci = {};
-        ci.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-        ci.commandPool = g->pool;
-        ci.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-        ci.commandBufferCount = 2;
-        VkCommandBuffer commands[2];
-        r = vkAllocateCommandBuffers(device, &ci, commands);
-        if (r != VK_SUCCESS) break;
-        f.handles.draw = commands[0];
-        f.handles.upload = commands[1];
-        VkFenceCreateInfo fi = {};
-        fi.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-        VkSemaphoreCreateInfo si = {};
-        si.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
-        VkFence fence;
-        r = vkCreateFence(device, &fi, nullptr, &fence);
-        if (r != VK_SUCCESS) break;
-        f.handles.fence = fence;
-        VkSemaphore semaphore;
-        r = vkCreateSemaphore(device, &si, nullptr, &semaphore);
-        if (r == VK_SUCCESS) f.handles.acquire = semaphore;
-    }
+    VkResult r = g->core.open(instance, physical, device, queue, family, VK_API_VERSION_1_3, count, 8u << 20);
     if (r != VK_SUCCESS) {
-        rwvkGpuClose(g, nullptr);
+        delete g;
         return r;
     }
-    for (uint32_t i = 0; i < count; ++i) slots[i] = g->slots[i].handles;
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto &f = g->core.frames[i];
+        slots[i] = {f.cmd, f.uploadCmd, f.acquireSem, f.fence};
+    }
     *out = g;
     return VK_SUCCESS;
 }
@@ -249,16 +144,16 @@ VkResult rwvkGpuLayout(RwvkGpu *g, VkDescriptorSetLayout *set, VkPipelineLayout 
     si.bindingCount = 4;
     si.pBindings = bindings;
     VkDescriptorSetLayout s;
-    VkResult r = vkCreateDescriptorSetLayout(g->device, &si, nullptr, &s);
+    VkResult r = vkCreateDescriptorSetLayout(g->core.device, &si, nullptr, &s);
     if (r != VK_SUCCESS) return r;
     VkPipelineLayoutCreateInfo li = {};
     li.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
     li.setLayoutCount = 1;
     li.pSetLayouts = &s;
     VkPipelineLayout l;
-    r = vkCreatePipelineLayout(g->device, &li, nullptr, &l);
+    r = vkCreatePipelineLayout(g->core.device, &li, nullptr, &l);
     if (r != VK_SUCCESS) {
-        vkDestroyDescriptorSetLayout(g->device, s, nullptr);
+        vkDestroyDescriptorSetLayout(g->core.device, s, nullptr);
         return r;
     }
     *set = g->setLayout = s;
@@ -268,50 +163,13 @@ VkResult rwvkGpuLayout(RwvkGpu *g, VkDescriptorSetLayout *set, VkPipelineLayout 
 
 VkResult rwvkGpuDisplay(RwvkGpu *g, const VkSwapchainCreateInfoKHR *info, RwvkDisplay *out)
 {
-    if (!g || !info || !out || info->oldSwapchain != g->display.chain) return VK_ERROR_INITIALIZATION_FAILED;
-    auto &d = g->display;
-    if (d.acquired != UINT32_MAX) return VK_ERROR_INITIALIZATION_FAILED;
+    if (!g || !info || !out || info->oldSwapchain != g->core.display.chain) return VK_ERROR_INITIALIZATION_FAILED;
+    if (g->acquired != UINT32_MAX) return VK_ERROR_INITIALIZATION_FAILED;
     *out = {};
-    Display next;
-    next.extent = info->imageExtent;
-    VkResult r = vkCreateSwapchainKHR(g->device, info, nullptr, &next.chain);
-    // Supplying oldSwapchain retires it even if creation fails. Never acquire from it again.
-    d.clear(g->device);
+    VkResult r = g->core.createDisplay(info);
     if (r != VK_SUCCESS) return r;
-    uint32_t count = 0;
-    do {
-        r = vkGetSwapchainImagesKHR(g->device, next.chain, &count, nullptr);
-        if (r != VK_SUCCESS || !count) break;
-        next.images.resize(count);
-        r = vkGetSwapchainImagesKHR(g->device, next.chain, &count, next.images.data());
-    } while (r == VK_INCOMPLETE);
-    if (r == VK_SUCCESS && !count) r = VK_ERROR_INITIALIZATION_FAILED;
-    if (r == VK_SUCCESS) next.images.resize(count);
-    for (uint32_t i = 0; i < count && r == VK_SUCCESS; ++i) {
-        VkImageViewCreateInfo vi = {};
-        vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-        vi.image = next.images[i];
-        vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
-        vi.format = info->imageFormat;
-        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        VkImageView v;
-        r = vkCreateImageView(g->device, &vi, nullptr, &v);
-        if (r != VK_SUCCESS) break;
-        next.views.push_back(v);
-        // Presentation consumes this semaphore independently of the drawing fence.
-        // Reuse it only after reacquiring the same swapchain image.
-        VkSemaphoreCreateInfo si = {};
-        si.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
-        VkSemaphore ready;
-        r = vkCreateSemaphore(g->device, &si, nullptr, &ready);
-        if (r == VK_SUCCESS) next.ready.push_back(ready);
-    }
-    if (r != VK_SUCCESS) {
-        next.clear(g->device);
-        return r;
-    }
-    d = std::move(next);
-    *out = {d.chain, count, d.images.data(), d.views.data(), d.ready.data()};
+    const auto &d = g->core.display;
+    *out = {d.chain, uint32_t(d.images.size()), d.images.data(), d.views.data(), d.ready.data()};
     ++g->stats.swapchains;
     return VK_SUCCESS;
 }
@@ -319,44 +177,34 @@ VkResult rwvkGpuDisplay(RwvkGpu *g, const VkSwapchainCreateInfoKHR *info, RwvkDi
 VkResult rwvkGpuAcquire(RwvkGpu *g, uint32_t *image)
 {
     if (!g || !image || !g->recording) return VK_ERROR_INITIALIZATION_FAILED;
-    if (!g->display.chain) return VK_ERROR_OUT_OF_DATE_KHR;
-    auto &d = g->display;
-    if (d.acquired != UINT32_MAX) return VK_ERROR_INITIALIZATION_FAILED;
-    VkResult r = vkAcquireNextImageKHR(g->device, d.chain, UINT64_MAX, g->active->handles.acquire,
-                                       VK_NULL_HANDLE, image);
-    if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) d.acquired = *image;
+    if (!g->core.display.chain) return VK_ERROR_OUT_OF_DATE_KHR;
+    if (g->acquired != UINT32_MAX) return VK_ERROR_INITIALIZATION_FAILED;
+    VkResult r = g->core.acquire(image);
+    if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) g->acquired = *image;
     return r;
 }
 
 VkResult rwvkFinishFrame(RwvkGpu *g, RwvkWorld *world, const RwvkPresent *pass)
 {
     if (!g || !g->recording) return VK_ERROR_INITIALIZATION_FAILED;
-    auto &d = g->display;
+    const auto &d = g->core.display;
     if (!pass) return rwvkGpuSubmit(g, VK_NULL_HANDLE, false);
-    const uint32_t i = d.acquired;
-    if (!world || i >= d.images.size() || d.submitted) return VK_ERROR_INITIALIZATION_FAILED;
+    const uint32_t i = g->acquired;
+    if (!world || i >= d.images.size() || g->presentable) return VK_ERROR_INITIALIZATION_FAILED;
     auto p = *pass;
     p.image = d.images[i];
     p.view = d.views[i];
     p.extent = d.extent;
-    if (!rwvkPresentPass(g, world, g->active->handles.draw, &p)) return VK_ERROR_INITIALIZATION_FAILED;
+    if (!rwvkPresentPass(g, world, g->core.frame->cmd, &p)) return VK_ERROR_INITIALIZATION_FAILED;
     return rwvkGpuSubmit(g, d.ready[i], false);
 }
 
 VkResult rwvkGpuPresent(RwvkGpu *g, uint32_t image, const void *timing)
 {
-    if (!g || g->recording || !g->display.submitted || image != g->display.acquired)
-        return VK_ERROR_INITIALIZATION_FAILED;
-    VkPresentInfoKHR info = {};
-    info.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
-    info.pNext = timing;
-    info.waitSemaphoreCount = info.swapchainCount = 1;
-    info.pWaitSemaphores = &g->display.ready[image];
-    info.pSwapchains = &g->display.chain;
-    info.pImageIndices = &image;
-    VkResult r = vkQueuePresentKHR(g->queue, &info);
-    g->display.acquired = UINT32_MAX;
-    g->display.submitted = false;
+    if (!g || g->recording || !g->presentable || image != g->acquired) return VK_ERROR_INITIALIZATION_FAILED;
+    VkResult r = g->core.present(image, timing);
+    g->acquired = UINT32_MAX;
+    g->presentable = false;
     if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) ++g->stats.presents;
     return r;
 }
@@ -409,15 +257,14 @@ VkResult rwvkGpuPresentPaced(RwvkGpu *g, uint32_t image, const RwvkPacing *p, Rw
 
 VkResult rwvkGpuBegin(RwvkGpu *g, uint32_t slot)
 {
-    if (!g || g->recording || g->display.submitted || slot >= g->slots.size()) return VK_ERROR_INITIALIZATION_FAILED;
-    Frame &f = g->slots[slot];
-    VkResult r = g->complete(f);
+    if (!g || g->recording || g->presentable || slot >= g->core.frames.size()) return VK_ERROR_INITIALIZATION_FAILED;
+    if (g->core.frames[slot].submitted) ++g->stats.waits;
+    VkResult r = g->core.begin(slot);
     if (r != VK_SUCCESS) return r;
-    r = start(f.handles.draw);
+    r = g->core.beginCmd(g->core.frame->cmd);
     if (r != VK_SUCCESS) return r;
-    f.chunk = 0;
-    f.used = 0;
-    g->active = &f;
+    g->uploading = false;
+    g->transitions.clear();
     // Only a ring reset invalidates uniform slices, not a submit/resume for readback.
     ++g->frame;
     g->recording = true;
@@ -427,12 +274,11 @@ VkResult rwvkGpuBegin(RwvkGpu *g, uint32_t slot)
 VkResult rwvkGpuUploadBegin(RwvkGpu *g)
 {
     if (!g || !g->recording) return VK_ERROR_INITIALIZATION_FAILED;
-    auto &f = *g->active;
-    if (f.uploading) return VK_SUCCESS;
-    VkResult r = start(f.handles.upload);
-    f.uploading = r == VK_SUCCESS;
+    if (g->uploading) return VK_SUCCESS;
+    VkResult r = g->core.beginCmd(g->core.frame->uploadCmd);
+    g->uploading = r == VK_SUCCESS;
     // Unlike the ring frame, the upload epoch also changes on split submissions.
-    if (f.uploading) ++g->uploadBatch;
+    if (g->uploading) ++g->uploadBatch;
     return r;
 }
 
@@ -445,25 +291,25 @@ VkResult rwvkGpuWriteMip(RwvkGpu *g, VkImage image, VkBuffer src, const VkBuffer
     auto &i = it->second;
     const auto &sub = copy->imageSubresource;
     const uint32_t level = sub.mipLevel;
-    if (i.retired || i.aspect != VK_IMAGE_ASPECT_COLOR_BIT || i.samples != VK_SAMPLE_COUNT_1_BIT ||
+    if (i.aspect != VK_IMAGE_ASPECT_COLOR_BIT || i.samples != VK_SAMPLE_COUNT_1_BIT ||
         !(i.usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) || sub.aspectMask != i.aspect || sub.baseArrayLayer ||
         sub.layerCount != 1 || level >= i.levels || level >= 32 || copy->imageOffset.x || copy->imageOffset.y ||
         copy->imageOffset.z || copy->imageExtent.depth != 1 ||
         copy->imageExtent.width != std::max(1u, i.extent.width >> level) ||
         copy->imageExtent.height != std::max(1u, i.extent.height >> level)) return VK_ERROR_INITIALIZATION_FAILED;
-    auto &f = *g->active;
+    const auto &f = *g->core.frame;
     const auto dst = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     const bool attachment = (i.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0;
     if (usedByDraw || attachment) {
         // Earlier draws must see the old data. Even DST -> DST orders overlapping writes.
         if (*rendering) {
-            vkCmdEndRendering(f.handles.draw);
+            vkCmdEndRendering(f.cmd);
             *rendering = false;
         }
-        rwvkTransition(f.handles.draw, image, i.aspect, *layout, dst);
-        vkCmdCopyBufferToImage(f.handles.draw, src, image, dst, 1, copy);
+        rwvkTransition(f.cmd, image, i.aspect, *layout, dst);
+        vkCmdCopyBufferToImage(f.cmd, src, image, dst, 1, copy);
         *layout = attachment ? VK_IMAGE_LAYOUT_GENERAL : dst;
-        if (attachment) rwvkTransition(f.handles.draw, image, i.aspect, dst, *layout);
+        if (attachment) rwvkTransition(f.cmd, image, i.aspect, dst, *layout);
         ++g->stats.uploads;
         return VK_SUCCESS;
     }
@@ -474,7 +320,7 @@ VkResult rwvkGpuWriteMip(RwvkGpu *g, VkImage image, VkBuffer src, const VkBuffer
     if (i.batch != g->uploadBatch) {
         i.batch = g->uploadBatch;
         i.written = 0;
-        rwvkTransition(f.handles.upload, image, i.aspect, *layout, dst);
+        rwvkTransition(f.uploadCmd, image, i.aspect, *layout, dst);
         VkImageMemoryBarrier b = {};
         b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
         b.image = image;
@@ -484,12 +330,12 @@ VkResult rwvkGpuWriteMip(RwvkGpu *g, VkImage image, VkBuffer src, const VkBuffer
         b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0, 1};
-        f.transitions.push_back(b);
+        g->transitions.push_back(b);
     } else if (i.written & bit) {
-        rwvkTransition(f.handles.upload, image, i.aspect, dst, dst);
+        rwvkTransition(f.uploadCmd, image, i.aspect, dst, dst);
     }
     i.written |= bit;
-    vkCmdCopyBufferToImage(f.handles.upload, src, image, dst, 1, copy);
+    vkCmdCopyBufferToImage(f.uploadCmd, src, image, dst, 1, copy);
     *layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     ++g->stats.uploads;
     return VK_SUCCESS;
@@ -498,49 +344,40 @@ VkResult rwvkGpuWriteMip(RwvkGpu *g, VkImage image, VkBuffer src, const VkBuffer
 VkResult rwvkGpuSubmit(RwvkGpu *g, VkSemaphore present, bool resume)
 {
     if (!g || !g->recording || (present && resume)) return VK_ERROR_INITIALIZATION_FAILED;
-    auto &d = g->display;
-    if (present ? (d.acquired >= d.ready.size() || d.ready[d.acquired] != present)
-                : (d.acquired != UINT32_MAX && !resume)) return VK_ERROR_INITIALIZATION_FAILED;
-    auto &f = *g->active;
-    VkResult r = vkEndCommandBuffer(f.handles.draw);
+    const auto &d = g->core.display;
+    if (present ? (g->acquired >= d.ready.size() || d.ready[g->acquired] != present)
+                : (g->acquired != UINT32_MAX && !resume)) return VK_ERROR_INITIALIZATION_FAILED;
+    auto &f = *g->core.frame;
+    VkResult r = vkEndCommandBuffer(f.cmd);
     if (r != VK_SUCCESS) return r;
     VkCommandBuffer list[2];
-    VkSubmitInfo info = {};
-    info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-    info.pCommandBuffers = list;
-    if (f.uploading) {
+    uint32_t count = 0;
+    if (g->uploading) {
         VkMemoryBarrier b = {};
         b.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
         b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
         b.dstAccessMask = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT;
-        vkCmdPipelineBarrier(f.handles.upload, VK_PIPELINE_STAGE_TRANSFER_BIT,
+        vkCmdPipelineBarrier(f.uploadCmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
                              VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
                              VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 1, &b, 0, nullptr,
-                             uint32_t(f.transitions.size()), f.transitions.data());
-        r = vkEndCommandBuffer(f.handles.upload);
+                             uint32_t(g->transitions.size()), g->transitions.data());
+        r = vkEndCommandBuffer(f.uploadCmd);
         if (r != VK_SUCCESS) return r;
-        list[info.commandBufferCount++] = f.handles.upload;
+        list[count++] = f.uploadCmd;
     }
-    list[info.commandBufferCount++] = f.handles.draw;
-    VkPipelineStageFlags wait = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-    if (present) {
-        info.waitSemaphoreCount = info.signalSemaphoreCount = 1;
-        info.pWaitSemaphores = &f.handles.acquire;
-        info.pWaitDstStageMask = &wait;
-        info.pSignalSemaphores = &present;
-    }
-    r = vkQueueSubmit(g->queue, 1, &info, f.handles.fence);
+    list[count++] = f.cmd;
+    r = g->core.submit(list, count, present ? VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT : 0, present);
     if (r != VK_SUCCESS) return r;
-    if (present) d.submitted = true;
+    if (present) g->presentable = true;
     ++g->stats.submits;
-    f.transitions.clear();
-    f.uploading = false;
-    f.submitted = true;
+    g->transitions.clear();
+    g->uploading = false;
     g->recording = false;
     if (!resume) return VK_SUCCESS;
-    r = g->complete(f);
+    ++g->stats.waits;
+    r = g->core.wait(&f);
     if (r != VK_SUCCESS) return r;
-    r = start(f.handles.draw);
+    r = g->core.beginCmd(f.cmd);
     g->recording = r == VK_SUCCESS;
     return r;
 }
@@ -559,7 +396,7 @@ VkResult rwvkReadPixels(RwvkGpu *g, VkImage image, VkImageLayout layout, VkForma
     RwvkSlice dst = {};
     VkResult r = rwvkGpuBuffer(g, channels * (wide ? 2 : 1), VK_BUFFER_USAGE_TRANSFER_DST_BIT, true, &dst);
     if (r != VK_SUCCESS) return r;
-    const auto cmd = g->active->handles.draw;
+    const auto cmd = g->core.frame->cmd;
     const auto src = layout == VK_IMAGE_LAYOUT_GENERAL ? layout : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
     rwvkTransition(cmd, image, VK_IMAGE_ASPECT_COLOR_BIT, layout, src);
     VkBufferImageCopy copy = {};
@@ -589,54 +426,22 @@ VkResult rwvkReadPixels(RwvkGpu *g, VkImage image, VkImageLayout layout, VkForma
 VkResult rwvkGpuBuffer(RwvkGpu *g, VkDeviceSize bytes, VkBufferUsageFlags usage, bool readback, RwvkSlice *out)
 {
     if (!g || !bytes || !usage || !out) return VK_ERROR_INITIALIZATION_FAILED;
-    VkBufferCreateInfo info = {};
-    info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-    info.size = bytes;
-    info.usage = usage;
-    VmaAllocationCreateInfo ai = {};
-    ai.usage = VMA_MEMORY_USAGE_AUTO;
-    ai.requiredFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-    ai.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT | (readback ? VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT
-                                                           : VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT);
-    if (readback) ai.preferredFlags = VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
-    VmaAllocation allocation;
-    VmaAllocationInfo memory;
-    VkBuffer b;
-    VkResult r = vmaCreateBuffer(g->allocator, &info, &ai, &b, &allocation, &memory);
+    rwvk::CoreBuffer b;
+    VkResult r = g->core.createBuffer(bytes, usage, readback, &b);
     if (r != VK_SUCCESS) return r;
-    if (!memory.pMappedData) {
-        vmaDestroyBuffer(g->allocator, b, allocation);
-        return VK_ERROR_MEMORY_MAP_FAILED;
-    }
-    g->buffers.emplace(b, allocation);
+    g->buffers.emplace(b.buf, b.alloc);
     ++g->stats.buffers;
-    *out = {b, 0, memory.pMappedData};
+    *out = {b.buf, 0, b.mapped};
     return VK_SUCCESS;
 }
 
 VkResult rwvkGpuSlice(RwvkGpu *g, VkDeviceSize bytes, VkDeviceSize align, RwvkSlice *out)
 {
     if (!g || !g->recording || !out || !bytes || !align) return VK_ERROR_INITIALIZATION_FAILED;
-    auto &f = *g->active;
-    while (f.chunk < f.chunks.size()) {
-        const auto &c = f.chunks[f.chunk];
-        VkDeviceSize pad = (align - f.used % align) % align;
-        if (pad <= c.capacity - f.used && bytes <= c.capacity - f.used - pad) break;
-        ++f.chunk;
-        f.used = 0;
-    }
-    if (f.chunk == f.chunks.size()) {
-        Chunk c = {};
-        c.capacity = std::max<VkDeviceSize>(bytes, 8u << 20);
-        VkResult r = rwvkGpuBuffer(g, c.capacity, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
-                                   VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false, &c.storage);
-        if (r != VK_SUCCESS) return r;
-        f.chunks.push_back(c);
-    }
-    *out = f.chunks[f.chunk].storage;
-    out->offset = f.used + (align - f.used % align) % align;
-    out->mapped = static_cast<char *>(out->mapped) + out->offset;
-    f.used = out->offset + bytes;
+    rwvk::RingSlice s;
+    VkResult r = g->core.slice(bytes, align, 0, &s);
+    if (r != VK_SUCCESS) return r;
+    *out = {s.buf, s.offset, s.mapped};
     ++g->stats.slices;
     return VK_SUCCESS;
 }
@@ -658,7 +463,7 @@ VkResult rwvkGpuUniform(RwvkGpu *g, const void *data, size_t bytes, bool dirty, 
 VkResult rwvkGpuStatic(RwvkGpu *g, RwvkWorld *w, const void *data, VkDeviceSize bytes, VkBufferUsageFlags usage,
                        VkCommandBuffer upload, VkBuffer *out)
 {
-    if (!g || (upload && (!g->recording || !g->active->uploading || upload != g->active->handles.upload)))
+    if (!g || (upload && (!g->recording || !g->uploading || upload != g->core.frame->uploadCmd)))
         return VK_ERROR_INITIALIZATION_FAILED;
     struct Request { RwvkGpu *gpu; VkDeviceSize bytes; VkCommandBuffer cmd; VmaAllocation allocation; };
     Request request = {g, bytes, upload, nullptr};
@@ -672,7 +477,7 @@ VkResult rwvkGpuStatic(RwvkGpu *g, RwvkWorld *w, const void *data, VkDeviceSize 
         }
         VmaAllocationInfo allocated;
         VmaAllocation allocation;
-        if (vmaAllocateMemory(q.gpu->allocator, req, &ai, &allocation, &allocated) != VK_SUCCESS) return false;
+        if (vmaAllocateMemory(q.gpu->core.allocator, req, &ai, &allocation, &allocated) != VK_SUCCESS) return false;
         q.allocation = allocation;
         s->memory = allocated.deviceMemory;
         s->offset = allocated.offset;
@@ -691,15 +496,14 @@ VkResult rwvkGpuStatic(RwvkGpu *g, RwvkWorld *w, const void *data, VkDeviceSize 
     if (r == VK_SUCCESS) {
         g->buffers.emplace(*out, request.allocation);
         ++g->stats.buffers;
-    } else if (request.allocation) vmaFreeMemory(g->allocator, request.allocation);
+    } else if (request.allocation) vmaFreeMemory(g->core.allocator, request.allocation);
     return r;
 }
 
 void rwvkGpuReleaseBuffer(RwvkGpu *g, VkBuffer b, bool completed)
 {
     if (!g || !b) return;
-    if (completed || !g->active) g->destroy(b);
-    else g->active->deadBuffers.push_back(b);
+    g->release(b, completed);
 }
 
 VkResult rwvkGpuImage(RwvkGpu *g, const VkImageCreateInfo *info, VkImageAspectFlags aspect,
@@ -709,7 +513,7 @@ VkResult rwvkGpuImage(RwvkGpu *g, const VkImageCreateInfo *info, VkImageAspectFl
     VmaAllocationCreateInfo ai = {};
     ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
     Image i = {};
-    VkResult r = vmaCreateImage(g->allocator, info, &ai, &i.handles.image, &i.memory, nullptr);
+    VkResult r = vmaCreateImage(g->core.allocator, info, &ai, &i.handles.image, &i.memory, nullptr);
     if (r != VK_SUCCESS) return r;
     VkImageViewCreateInfo view = {};
     view.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
@@ -718,18 +522,18 @@ VkResult rwvkGpuImage(RwvkGpu *g, const VkImageCreateInfo *info, VkImageAspectFl
     view.format = info->format;
     if (swizzle) view.components = *swizzle;
     view.subresourceRange = {aspect, 0, info->mipLevels, 0, 1};
-    r = vkCreateImageView(g->device, &view, nullptr, &i.handles.sampled);
+    r = vkCreateImageView(g->core.device, &view, nullptr, &i.handles.sampled);
     if (r != VK_SUCCESS) {
-        vmaDestroyImage(g->allocator, i.handles.image, i.memory);
+        vmaDestroyImage(g->core.allocator, i.handles.image, i.memory);
         return r;
     }
     if ((info->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) && swizzle &&
         (swizzle->r || swizzle->g || swizzle->b || swizzle->a)) {
         view.components = {};
-        r = vkCreateImageView(g->device, &view, nullptr, &i.handles.attachment);
+        r = vkCreateImageView(g->core.device, &view, nullptr, &i.handles.attachment);
         if (r != VK_SUCCESS) {
-            vkDestroyImageView(g->device, i.handles.sampled, nullptr);
-            vmaDestroyImage(g->allocator, i.handles.image, i.memory);
+            vkDestroyImageView(g->core.device, i.handles.sampled, nullptr);
+            vmaDestroyImage(g->core.allocator, i.handles.image, i.memory);
             return r;
         }
     }
@@ -747,12 +551,7 @@ VkResult rwvkGpuImage(RwvkGpu *g, const VkImageCreateInfo *info, VkImageAspectFl
 
 void rwvkGpuReleaseImage(RwvkGpu *g, VkImage image)
 {
-    if (!g || !image) return;
-    auto it = g->images.find(image);
-    if (it == g->images.end() || it->second.retired) return;
-    it->second.retired = true;
-    if (g->active) g->active->deadImages.push_back(image);
-    else g->destroy(image);
+    if (g && image) g->release(image);
 }
 
 VkResult rwvkGpuSetTarget(RwvkGpu *g, VkImage color, VkImage depth, VkImage shared, VkImage multi)
@@ -761,7 +560,7 @@ VkResult rwvkGpuSetTarget(RwvkGpu *g, VkImage color, VkImage depth, VkImage shar
     auto it = g->images.find(color);
     if (it == g->images.end()) return VK_ERROR_INITIALIZATION_FAILED;
     auto &c = it->second;
-    if (c.retired || !(c.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) || c.samples != VK_SAMPLE_COUNT_1_BIT ||
+    if (!(c.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) || c.samples != VK_SAMPLE_COUNT_1_BIT ||
         c.levels != 1 || c.aspect != VK_IMAGE_ASPECT_COLOR_BIT) return VK_ERROR_INITIALIZATION_FAILED;
     const Image *m = multi ? g->live(multi) : nullptr;
     if (multi && (!m || !(m->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) || m->samples == c.samples ||
@@ -800,7 +599,7 @@ VkResult rwvkGpuBeginTarget(RwvkGpu *g, VkImage color, bool sampled, bool *needs
     const Image *depth = g->resolve(c->depth);
     if (!draw || (c->depth.handle && !depth)) return VK_ERROR_INITIALIZATION_FAILED;
     const auto &views = draw->handles;
-    rwvkBeginTarget(g->active->handles.draw, draw->extent, views.attachment ? views.attachment : views.sampled,
+    rwvkBeginTarget(g->core.frame->cmd, draw->extent, views.attachment ? views.attachment : views.sampled,
                     depth ? depth->handles.sampled : VK_NULL_HANDLE, sampled && draw == c);
     *needsResolve = draw != c;
     return VK_SUCCESS;
@@ -815,7 +614,7 @@ VkResult rwvkGpuSampler(RwvkGpu *g, uint64_t key, const VkSamplerCreateInfo *inf
         return VK_SUCCESS;
     }
     VkSampler s;
-    VkResult r = vkCreateSampler(g->device, info, nullptr, &s);
+    VkResult r = vkCreateSampler(g->core.device, info, nullptr, &s);
     if (r != VK_SUCCESS) return r;
     g->samplers.emplace(key, s);
     ++g->stats.samplers;
@@ -845,7 +644,7 @@ VkResult rwvkGpuPostPipeline(RwvkGpu *g, VkPipelineCache cache, VkPipelineLayout
     dynamic.pDynamicStates = states;
     RwvkPipeline p = {layout, VK_NULL_HANDLE, &target, vs, fs, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
                       VK_SAMPLE_COUNT_1_BIT, &input, &raster, nullptr, &color, &dynamic};
-    VkResult r = rwvkCreatePipeline(g->device, cache, &p, out);
+    VkResult r = rwvkCreatePipeline(g->core.device, cache, &p, out);
     if (r == VK_SUCCESS) {
         g->passes.push_back(*out);
         ++g->stats.passes;
@@ -857,7 +656,7 @@ bool rwvkGpuPost(RwvkGpu *g, RwvkWorld *w, VkPipelineLayout layout, PFN_vkCmdPus
                  const VkDescriptorImageInfo *images)
 {
     if (!g || !g->recording) return false;
-    auto cmd = g->active->handles.draw;
+    auto cmd = g->core.frame->cmd;
     if (!rwvkWorldDescriptors(w, cmd, layout, push, nullptr, images, 3)) return false;
     vkCmdDraw(cmd, 3, 1, 0, 0);
     ++g->stats.posts;
