@@ -1,14 +1,4 @@
 // librw GL3 platform on Vulkan: render state, uniforms, shaders, pipelines, drawing.
-#include <thread>
-#include <mutex>
-#include <condition_variable>
-#include <deque>
-#include <functional>
-#ifdef __linux__
-#include <sys/resource.h>
-#include <sys/syscall.h>
-#include <unistd.h>
-#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -32,6 +22,8 @@
 #include "vkborrow.h"
 
 #define PLUGIN_ID 0
+
+using namespace rwvk;
 
 namespace rw {
 namespace gl3 {
@@ -1195,57 +1187,10 @@ cacheFile(const char *name)
 	return std::string(vkCacheDir()) + "/" + name;
 }
 
-static bool
-readFile(const std::string &path, std::vector<uint8> *data)
+std::string
+vkPipelineCacheFile(void)
 {
-	FILE *f = fopen(path.c_str(), "rb");
-	if(f == nil)
-		return false;
-	fseek(f, 0, SEEK_END);
-	long sz = ftell(f);
-	fseek(f, 0, SEEK_SET);
-	bool ok = sz > 0;
-	if(ok){
-		data->resize(sz);
-		ok = fread(data->data(), 1, sz, f) == (size_t)sz;
-	}
-	fclose(f);
-	return ok;
-}
-
-static bool
-writeFile(const std::string &path, const void *data, size_t size)
-{
-	std::string tmp = path + ".tmp";
-	FILE *f = fopen(tmp.c_str(), "wb");
-	if(f == nil)
-		return false;
-	bool ok = fwrite(data, 1, size, f) == size;
-	ok = fclose(f) == 0 && ok;
-	if(ok)
-		ok = rename(tmp.c_str(), path.c_str()) == 0;
-	else
-		remove(tmp.c_str());
-	return ok;
-}
-
-// header of VkPipelineCache data, checked so a cache from another GPU/driver isn't passed on
-void
-vkLoadPipelineCacheData(std::vector<uint8> *data)
-{
-	data->clear();
-	if(!readFile(cacheFile("pipelines.bin"), data))
-		return;
-	if(data->size() < 16 + VK_UUID_SIZE){
-		data->clear();
-		return;
-	}
-	uint32 hdr[4];
-	memcpy(hdr, data->data(), 16);
-	if(hdr[0] < 16 + VK_UUID_SIZE || hdr[1] != VK_PIPELINE_CACHE_HEADER_VERSION_ONE ||
-	   hdr[2] != vkGlobals.props.vendorID || hdr[3] != vkGlobals.props.deviceID ||
-	   memcmp(data->data() + 16, vkGlobals.props.pipelineCacheUUID, VK_UUID_SIZE) != 0)
-		data->clear();
+	return cacheFile("pipelines.bin");
 }
 
 static bool
@@ -1343,126 +1288,45 @@ recordPipeline(const PipeKey &k)
  * RW_VK_WARM=0: as before, the recorded ones at the start and everything else in the frame that needs it.
  */
 
-struct WarmState
-{
-	struct Job { uint64 key; PipeDesc desc; };
-	std::mutex mutex;
-	std::condition_variable work, done;
-	std::deque<Job> jobs;
-	std::vector<std::pair<uint64, VkPipeline>> made;
-	std::function<void(void)> save;
-	uint64 building;
-	bool busy, stop;
-};
-// never destroyed: an exit without a shutdown would destroy it under the thread
-static WarmState &warm = *new WarmState();
-static std::thread *warmThread;
+static Warmer warmer;
 
-static void
-warmLoop(void)
+static std::string
+warmKey(uint64 key)
 {
-#ifdef __linux__
-	setpriority(PRIO_PROCESS, syscall(SYS_gettid), 5);	// the game comes first
-#endif
-	std::unique_lock<std::mutex> lock(warm.mutex);
-	for(;;){
-		warm.work.wait(lock, []{ return warm.stop || !warm.jobs.empty() || warm.save; });
-		if(warm.stop)
-			return;
-		if(warm.jobs.empty()){
-			std::function<void(void)> save;
-			save.swap(warm.save);
-			lock.unlock();
-			save();
-			lock.lock();
-			continue;
-		}
-		WarmState::Job job = warm.jobs.front();
-		warm.jobs.pop_front();
-		warm.building = job.key;
-		warm.busy = true;
-		lock.unlock();
-		VkPipeline p = createPipeline(job.desc);
-		lock.lock();
-		warm.busy = false;
-		warm.made.push_back({ job.key, p });
-		warm.done.notify_all();
-	}
+	return std::string((char*)&key, sizeof(key));
 }
 
-static void
-warmStart(void)
+static uint64
+warmKey(const std::string &key)
 {
-	if(warmThread == nil)
-		warmThread = new std::thread(warmLoop);
+	uint64 k;
+	memcpy(&k, key.data(), sizeof(k));
+	return k;
 }
 
-// with the mutex held
 static void
 warmTake(void)
 {
-	for(auto &m : warm.made){
-		pipelines[m.first] = m.second;
+	for(const Warmer::Made &m : warmer.take()){
+		pipelines[warmKey(m.first)] = m.second;
 		newPipelines++;	// the driver's cache has grown
 	}
-	warm.made.clear();
 }
 
 // The pipeline if it's made or being made. Else the caller makes it.
 static VkPipeline
 warmFind(uint64 key)
 {
-	if(warmThread == nil)
-		return VK_NULL_HANDLE;
-	std::unique_lock<std::mutex> lock(warm.mutex);
-	warm.done.wait(lock, [key]{ return !(warm.busy && warm.building == key); });
+	warmer.settle(warmKey(key));
 	warmTake();
 	auto it = pipelines.find(key);
-	if(it != pipelines.end())
-		return it->second;
-	for(auto j = warm.jobs.begin(); j != warm.jobs.end(); ++j)
-		if(j->key == key){
-			warm.jobs.erase(j);
-			break;
-		}
-	return VK_NULL_HANDLE;
-}
-
-// Forget the queued pipelines of a shader and wait for the one being made
-static void
-warmForget(int32 id)
-{
-	if(warmThread == nil)
-		return;
-	std::unique_lock<std::mutex> lock(warm.mutex);
-	for(auto j = warm.jobs.begin(); j != warm.jobs.end();)
-		if((int32)(j->key & 0x7F) == id)
-			j = warm.jobs.erase(j);
-		else
-			++j;
-	warm.done.wait(lock, [id]{ return !(warm.busy && (int32)(warm.building & 0x7F) == id); });
-	warmTake();
+	return it == pipelines.end() ? VK_NULL_HANDLE : it->second;
 }
 
 static void
 warmStop(void)
 {
-	if(warmThread == nil)
-		return;
-	{
-		std::lock_guard<std::mutex> lock(warm.mutex);
-		warm.jobs.clear();
-		warm.stop = true;
-		warm.work.notify_one();
-	}
-	warmThread->join();
-	delete warmThread;
-	warmThread = nil;
-	warm.stop = false;
-	if(warm.save){	// not written yet: the next save does it
-		warm.save = nullptr;
-		newPipelines++;
-	}
+	warmer.stop();
 	warmTake();
 }
 
@@ -1472,6 +1336,7 @@ vkPrewarmPipelines(VkShaderData *sd)
 {
 	if(!pipeRecordsLoaded)
 		loadPipeRecords();
+	std::vector<Warmer::Job> jobs;
 	int32 n = 0;
 	for(PipeRecord &r : pipeRecords){
 		int32 id;
@@ -1499,17 +1364,10 @@ vkPrewarmPipelines(VkShaderData *sd)
 			pipelines[key] = createPipeline(describePipeline(k));
 			continue;
 		}
-		warmStart();
-		std::lock_guard<std::mutex> lock(warm.mutex);
-		bool known = warm.busy && warm.building == key;
-		for(auto &j : warm.jobs)
-			known = known || j.key == key;
-		for(auto &m : warm.made)
-			known = known || m.first == key;
-		if(!known)
-			warm.jobs.push_back({ key, describePipeline(k) });
-		warm.work.notify_one();
+		PipeDesc desc = describePipeline(k);
+		jobs.push_back(Warmer::Job(warmKey(key), [desc]{ return createPipeline(desc); }));
 	}
+	warmer.queue(jobs, false);
 	if(n && getenv("RW_VK_VERBOSE"))
 		fprintf(stderr, "librw vulkan: %s %d pipelines\n", warmEnabled() ? "queued" : "prewarmed", n);
 }
@@ -1526,12 +1384,7 @@ vkPrewarmAllPipelines(void)
 static void
 savePipelineState(const std::vector<PipeRecord> &records)
 {
-	size_t sz = 0;
-	if(vkGetPipelineCacheData(vkGlobals.device, vkGlobals.pipeCache, &sz, nil) == VK_SUCCESS && sz){
-		std::vector<uint8> d(sz);
-		if(vkGetPipelineCacheData(vkGlobals.device, vkGlobals.pipeCache, &sz, d.data()) == VK_SUCCESS)
-			writeFile(cacheFile("pipelines.bin"), d.data(), sz);
-	}
+	vkGlobals.pipeCacheFile.save();
 	std::vector<uint8> d(12 + records.size()*sizeof(PipeRecord));
 	uint32 hdr[3] = { PIPEREC_MAGIC, PIPEREC_VERSION, (uint32)records.size() };
 	memcpy(d.data(), hdr, 12);
@@ -1554,20 +1407,15 @@ vkSavePipelineState(void)
 void
 vkPipelineStateTick(void)
 {
-	if(warmThread){
-		std::lock_guard<std::mutex> lock(warm.mutex);
-		warmTake();
-	}
+	warmTake();
 	if(newPipelines == 0)
 		return;
-	if(++framesSinceSave >= 600){
+	if(++framesSinceSave >= 600 && !warmer.busy()){
 		if(warmEnabled()){
 			framesSinceSave = 0;
 			newPipelines = 0;
-			warmStart();
-			std::lock_guard<std::mutex> lock(warm.mutex);
-			warm.save = [records = pipeRecords]{ savePipelineState(records); };
-			warm.work.notify_one();
+			std::vector<PipeRecord> records = pipeRecords;
+			warmer.run([records]{ savePipelineState(records); });
 		}else
 			vkSavePipelineState();
 	}
@@ -1576,7 +1424,8 @@ vkPipelineStateTick(void)
 void
 vkDestroyPipelinesOfShader(int32 id)
 {
-	warmForget(id);
+	warmer.forget([id](const std::string &key){ return (int32)(warmKey(key) & 0x7F) == id; });
+	warmTake();
 	bool any = false;
 	for(auto &kv : pipelines)
 		if((int32)(kv.first & 0x7F) == id){

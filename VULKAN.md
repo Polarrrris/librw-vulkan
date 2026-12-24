@@ -76,6 +76,9 @@ without decompressing, converting and uploading it as RGBA8 first.
 deferred destruction, submission and the swapchain. It knows no engine or window. Both `vkdevice.cpp`
 (librw's own backend) and `vkframe.cpp` (hosts with their own renderer) are built on it.
 
+`vkwarm.h`, also for both: a thread that makes pipelines ahead of the draws that need them and does
+slow writes, and the driver's pipeline cache on disk. Which pipelines are worth making is the renderer's.
+
 ### Pipelines
 
 `src/vulkan/vkpipelist.inc` lists pipelines recorded in earlier runs of the games

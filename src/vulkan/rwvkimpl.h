@@ -5,8 +5,10 @@
 #include <vulkan/vulkan.h>
 #include "vk_mem_alloc.h"
 
+#include <string>
 #include <vector>
 
+#include "vkwarm.h"
 #include "../gl/rwgl3.h"
 #include "../gl/rwgl3shader.h"
 #include "../gl/rwgl3plg.h"
@@ -69,7 +71,7 @@ void vkRegisterBuiltinUniforms(void);
 void vkShutdownShaderCompiler(void);
 const char *vkCacheDir(void);	// for files that persist across runs, created on demand
 // pipelines persist across runs: the driver's pipeline cache and the list of pipelines used
-void vkLoadPipelineCacheData(std::vector<uint8> *data);
+std::string vkPipelineCacheFile(void);
 void vkSavePipelineState(void);
 void vkPipelineStateTick(void);	// once per frame, saves now and then
 void vkPrewarmPipelines(VkShaderData *sd);	// nil: the built-in shaders
@@ -179,7 +181,8 @@ struct VkGlobals
 	VkDescriptorSetLayout uboSetLayout, texSetLayout;
 	VkPipelineLayout pipeLayout;
 	VkDescriptorPool descPool;
-	VkPipelineCache pipeCache;
+	VkPipelineCache pipeCache;	// pipeCacheFile's
+	rwvk::PipelineCache pipeCacheFile;
 	VkRenderPass renderPass;	// swapchain passes
 	VkRenderPass targetPass;	// render to texture
 	VkSampleCountFlagBits samples;	// of the swapchain passes

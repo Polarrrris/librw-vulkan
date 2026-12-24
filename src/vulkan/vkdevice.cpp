@@ -1982,17 +1982,9 @@ createLayoutsAndPools(void)
 	dpci.pPoolSizes = ps;
 	VKCHECK(vkCreateDescriptorPool(vkGlobals.device, &dpci, nil, &vkGlobals.descPool));
 
-	VkPipelineCacheCreateInfo pcci = {};
-	pcci.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
-	std::vector<uint8> cacheData;
-	vkLoadPipelineCacheData(&cacheData);
-	pcci.initialDataSize = cacheData.size();
-	pcci.pInitialData = cacheData.empty() ? nil : cacheData.data();
-	if(vkCreatePipelineCache(vkGlobals.device, &pcci, nil, &vkGlobals.pipeCache) != VK_SUCCESS){
-		pcci.initialDataSize = 0;
-		pcci.pInitialData = nil;
-		VKCHECK(vkCreatePipelineCache(vkGlobals.device, &pcci, nil, &vkGlobals.pipeCache));
-	}
+	vkGlobals.pipeCacheFile.open(vkGlobals.device, vkGlobals.props, vkPipelineCacheFile());
+	vkGlobals.pipeCache = vkGlobals.pipeCacheFile.cache;
+	assert(vkGlobals.pipeCache);
 
 	// dummy vertex data for attributes a mesh doesn't have:
 	// GL's default attribute value (0,0,0,1)
@@ -2156,7 +2148,7 @@ stopVulkan(void)
 	destroySwapchainResources();
 	vmaDestroyBuffer(vkGlobals.allocator, vkGlobals.dummyVbuf, vkGlobals.dummyValloc);
 	core.close();
-	vkDestroyPipelineCache(dev, vkGlobals.pipeCache, nil);
+	vkGlobals.pipeCacheFile.close();
 	vkDestroyDescriptorPool(dev, vkGlobals.descPool, nil);
 	vkDestroyPipelineLayout(dev, vkGlobals.pipeLayout, nil);
 	vkDestroyDescriptorSetLayout(dev, vkGlobals.texSetLayout, nil);
