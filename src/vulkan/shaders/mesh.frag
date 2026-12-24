@@ -106,10 +106,11 @@ main(void)
 #ifdef GS
 	if(FOG)
 		color.rgb = vec3(gsFog(ivec3(clamp(color.rgb, 0.0, 1.0)*255.0 + 0.5), u_fogColor.rgb, 1.0 - fog))/255.0;
-	// The console's reference: half of what the material's alpha leaves, never under 8 (from its GS commands)
+	// The console's reference: half of what the material's alpha leaves, never under 8 (from its GS commands),
+	// or the draw's own, given as a negative one
 	if(ALPHA_TEST) {
 		int whole = gsFloor(min(light.a, 1.0)*128.0), a = int(color.a*128.0 + 0.5);
-		if(whole >= 128 ? a < 64 : a <= max(whole >> 1, 8))
+		if(u_ambientLight.w < 0.0 ? a < int(0.5 - u_ambientLight.w*128.0) : whole >= 128 ? a < 64 : a <= max(whole >> 1, 8))
 			discard;
 	}
 #else
