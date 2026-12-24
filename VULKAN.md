@@ -88,6 +88,20 @@ slow writes, and the driver's pipeline cache on disk. Which pipelines are worth 
 Data for textures is copied from `Core::stage`'s buffers, by both. Each frame keeps one of 1 MB and
 frees the others it needed once the GPU is done, so loading a level doesn't leave the ring large.
 
+### Games with their own engine
+
+`vkrenderer.h` is a whole renderer without librw's engine: device and window, textures and targets, pipelines and
+their list on disk, the render thread, the swap with its gamma, FXAA, dither and frame pacing (`src/vulkan/hosted/`).
+The game sends it commands (`vkstream.h`) and fills in a `RwvkHost`: its settings, its window, its cache folder and
+what it wants to be told. [reSA](https://github.com/Polarrrris/reSA) uses it. It reads no environment variables and needs Vulkan 1.3, where librw's own backend needs 1.1.
+
+All its units and `vkframe.cpp` must be built with the same Vulkan headers: presents timed below the refresh rate need
+`VK_EXT_present_timing`, which the bundled headers don't have.
+
+It is made of parts that can be used on their own by a host with its own Vulkan 1.3 device: `vkborrow.h`,
+`vkframe.h`, `vkstream.h`, `vkworker.h`, `vkmesh.h`, `vkscreen.h`, `vkpass.h`, `vkmaterial.h` and `vkworld.h`
+(frames and memory, a typed command stream, a render worker thread, self-contained draws).
+
 ### Pipelines
 
 `src/vulkan/vkpipelist.inc` lists pipelines recorded in earlier runs of the games
@@ -110,13 +124,6 @@ A game controls it with these functions in `rwgl3.h`:
 | `setPS2Menu` | the next frames are a menu, drawn sharp at the size of the window |
 | `beginPS2Overlay` | the rest of the frame is drawn sharp on top, for the HUD |
 | `ps2FrameSize` | size of the emulated frame buffer |
-
-### Parts for other renderers
-
-`vkborrow.h`, `vkframe.h`, `vkstream.h`, `vkworker.h`, `vkmesh.h`, `vkscreen.h`, `vkpass.h`,
-`vkmaterial.h` and `vkworld.h` are for a host that has its own window and Vulkan 1.3 device:
-frames and memory, a typed command stream, a render worker thread and self-contained draws.
-[reSA](https://github.com/Polarrrris/reSA) is built on them.
 
 ### Environment variables
 

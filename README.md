@@ -5,12 +5,12 @@ runs the classic GTA games on Linux, from desktop PCs to cheap ARM handhelds.
 
 - **Drop-in for librw's GL3 platform.** Same API, native formats and pipelines, including custom pipelines and GLSL
   shaders made with `Shader::create`. Code written for the OpenGL backend runs on it without changes.
-- **Made for weak GPUs too.** Textures are transcoded to ASTC in the background, and pipelines, shaders and textures are
-  cached on disk.
+- **Made for weak GPUs too.** Textures are converted to ASTC where the GPU has no DXT, pipelines are made ahead of time by
+  a background thread, and pipelines, shaders and textures are cached on disk.
 - **PS2 mode** (optional): draws the way the PlayStation 2 did, with a 640x448 frame buffer, the colour math and alpha
   test of its GPU, and its flicker filter.
-- **Parts for other renderers**: a command stream, render worker and frame handling for games that bring their own
-  Vulkan device.
+- **Not only for librw's engine**: a game with an engine of its own can use the same renderer core through
+  [vkrenderer.h](src/vulkan/vkrenderer.h), with a render thread, FXAA and frame pacing. San Andreas does.
 
 On an R36S (RK3326, Mali-G31), GTA III gameplay goes from about 24 fps with OpenGL ES to about 60 fps with Vulkan.
 
@@ -47,7 +47,7 @@ of its librw and set the same options.
 - The Vulkan renderer only works with SDL2, not GLFW or SDL3.
 - Without `LIBRW_GL3_VULKAN` you get librw's OpenGL renderer.
 
-The GL3 platform needs Vulkan 1.1. The parts for other renderers, which reSA uses, need Vulkan 1.3.
+The GL3 platform needs Vulkan 1.1. The renderer for games with their own engine, which reSA uses, needs Vulkan 1.3.
 
 ## Documentation
 
@@ -75,7 +75,7 @@ librw-vulkan 是 [librw](https://github.com/aap/librw)(RenderWare 的開源重�
 ARM 掌機上運行經典 GTA。
 
 - 直接取代 librw 的 GL3 平台,API 不變,原本為 OpenGL 寫的代碼不用改
-- 照顧低階 GPU:紋理在背景轉成 ASTC,管線、著色器和紋理都有磁碟快取
+- 照顧低階 GPU:沒有 DXT 的 GPU 會把紋理轉成 ASTC,管線由背景執行緒提前建好,管線、著色器和紋理都有磁碟快取
 - 可選的 PS2 模式:640x448 畫面、PS2 的顏色運算與 alpha 測試、抗閃爍濾鏡
 - 在 R36S(Mali-G31)上,GTA III 遊戲中從 OpenGL ES 的約 24 fps 提升到約 60 fps
 
