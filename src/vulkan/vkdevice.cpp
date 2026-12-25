@@ -173,6 +173,7 @@ static bool sceneNearest;	// RW_VK_PS2_FILTER=nearest
 static bool sceneGs;		// the GS's math and alpha test. RW_VK_PS2_GS=0: off
 static bool sceneFlicker;	// blend neighbouring lines like the PS2's video output. RW_VK_PS2_FLICKER=0: off
 static bool sceneNoGs;
+static bool sceneOutputOnly;	// setPS2OutputOnly
 static PS2Options ps2Wanted = { 0, 640, 448, 1, 0, 0, 0.0f };
 static bool ps2Changed;		// ps2Wanted isn't in effect yet
 static bool scene16Bit;		// RW_VK_PS2_16BIT=1: dithered 16 bit frame buffer
@@ -914,7 +915,7 @@ chooseSceneMode(void)
 	sceneNative = ps2Wanted.width == 0 || ps2Wanted.height == 0;
 	sceneW = std::min(max, std::max(64, ps2Wanted.width));
 	sceneH = std::min(max, std::max(64, ps2Wanted.height));
-	sceneGs = sceneMode && !sceneNoGs;
+	sceneGs = sceneMode && !sceneNoGs && !sceneOutputOnly;
 	sceneFlicker = !!ps2Wanted.flicker;
 	scene16Bit = !!ps2Wanted.dither16;
 	sceneNearest = !!ps2Wanted.nearest;
@@ -945,6 +946,12 @@ setPS2Options(const PS2Options *opt)
 		return;
 	ps2Wanted = *opt;
 	ps2Changed = true;
+}
+
+void
+setPS2OutputOnly(bool32 only)
+{
+	sceneOutputOnly = !!only;
 }
 
 void

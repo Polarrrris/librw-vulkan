@@ -222,6 +222,9 @@ struct PS2Options
 };
 void setPS2Options(const PS2Options *opt);
 void getPS2Options(PS2Options *opt);
+// The game does the GS's math itself (or doesn't want it): PS2 mode is only the way from the finished
+// picture to the window, draws are as without it. Takes effect with the next change of the options
+void setPS2OutputOnly(bool32 only);
 // The next frames are a menu: sharp, as large as the picture in the window
 void setPS2Menu(bool32 menu);
 // The rest of this frame is a sharp overlay (HUD), as large as the picture in the window

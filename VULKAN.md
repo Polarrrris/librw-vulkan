@@ -122,6 +122,7 @@ A game controls it with these functions in `rwgl3.h`:
 | Function | Effect |
 |---|---|
 | `setPS2Options`, `getPS2Options` | on/off, frame buffer size, flicker filter, 16 bit dithering, smoothing, picture shape; can change while running |
+| `setPS2OutputOnly` | for a game that does the GS's math itself: only size, flicker filter, dithering, scaling and shape |
 | `setPS2Menu` | the next frames are a menu, drawn sharp at the size of the window |
 | `beginPS2Overlay` | the rest of the frame is drawn sharp on top, for the HUD |
 | `ps2FrameSize` | size of the emulated frame buffer |
