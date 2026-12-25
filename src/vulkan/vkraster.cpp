@@ -418,6 +418,10 @@ readbackLevel(VkRasterData *vr, int32 level, int32 w, int32 h, uint8 *dst, uint3
 	VmaAllocationInfo ai;
 	VKCHECK(vmaCreateBuffer(vkGlobals.allocator, &bci, &aci, &buf, &alloc, &ai));
 
+	// LCS: what was drawn into it is in the main cmd, which runs after the upload cmd
+	if(vr->pending && vr->renderable)
+		vkFlushUploadsAndWait();
+
 	bool main;
 	VkCommandBuffer cmd;
 	if(vr->pending){

@@ -1,4 +1,5 @@
 // librw GL3 platform on Vulkan: instance, device, swapchain, frames.
+#include <cfenv>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -149,6 +150,9 @@ static bool wantVsync = true, haveVsync = true;
 // depth is only stored when the previous frame needed a break, to save bandwidth on Mali.
 static VkRenderPass rpClearStore, rpLoad;
 static VkRenderPass rpTarget;	// render to texture (RGBA8 + depth, load/store)
+static VkRenderPass rpTargetClear[8];	// the same, but starts with a clear of 1 colour, 2 depth, 4 stencil: nothing is read into the tiles for that. 0 not used
+static uint32 clearAtStart;		// for the target pass that begins next
+static VkClearValue startValues[2];
 static bool canCopyFb;		// swapchain images usable as blit source
 static bool canReadFb;		// swapchain images usable as copy source
 // multisampling of the swapchain passes
@@ -797,14 +801,14 @@ makeOutputPass(void)
 // into it), depth. Target passes render to an RGBA8 texture and its depth.
 // All variants of one kind are compatible, so pipelines only depend on the kind.
 static VkRenderPass
-makeRenderPass(bool target, bool load, bool store)
+makeRenderPass(bool target, bool load, bool store, uint32 clear = 0)
 {
 	VkSampleCountFlagBits samples = target ? VK_SAMPLE_COUNT_1_BIT : msaaSamples;
 	bool msaa = samples != VK_SAMPLE_COUNT_1_BIT;
 	VkAttachmentDescription att[3] = {};
 	att[0].format = target ? VK_FORMAT_R8G8B8A8_UNORM : swapFormat;
 	att[0].samples = samples;
-	att[0].loadOp = load ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
+	att[0].loadOp = load && !(clear & 1) ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
 	att[0].storeOp = msaa && !store ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE;
 	att[0].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
 	att[0].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
@@ -820,9 +824,9 @@ makeRenderPass(bool target, bool load, bool store)
 	}
 	att[1].format = depthFormat;
 	att[1].samples = samples;
-	att[1].loadOp = load ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
+	att[1].loadOp = load && !(clear & 2) ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
 	att[1].storeOp = store ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
-	att[1].stencilLoadOp = att[1].loadOp;
+	att[1].stencilLoadOp = load && !(clear & 4) ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
 	att[1].stencilStoreOp = att[1].storeOp;
 	att[1].initialLayout = load ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
 	att[1].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
@@ -879,6 +883,8 @@ createRenderPass(void)
 	rpClearStore = makeRenderPass(false, false, true);
 	rpLoad = makeRenderPass(false, true, true);
 	rpTarget = makeRenderPass(true, true, true);
+	for(uint32 i = 1; i < 8; i++)
+		rpTargetClear[i] = makeRenderPass(true, true, true, i);
 	vkGlobals.targetPass = rpTarget;
 	vkGlobals.samples = msaaSamples;
 	if(sceneMode)
@@ -892,6 +898,8 @@ destroyRenderPasses(void)
 	vkDestroyRenderPass(vkGlobals.device, rpClearStore, nil);
 	vkDestroyRenderPass(vkGlobals.device, rpLoad, nil);
 	vkDestroyRenderPass(vkGlobals.device, rpTarget, nil);
+	for(uint32 i = 1; i < 8; i++)
+		vkDestroyRenderPass(vkGlobals.device, rpTargetClear[i], nil);
 	if(rpOutput) vkDestroyRenderPass(vkGlobals.device, rpOutput, nil);
 	rpOutput = VK_NULL_HANDLE;
 }
@@ -1142,10 +1150,12 @@ beginTarget(VkCommandBuffer cmd, VkRasterData *vr, VkRasterData *depth, VkRender
 	if(!vr->pending)
 		vr->layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
 
-	rbi->renderPass = rpTarget;
+	rbi->renderPass = clearAtStart ? rpTargetClear[clearAtStart] : rpTarget;
 	rbi->framebuffer = vr->fb;
 	rbi->renderArea.extent = { (uint32)vr->width, (uint32)vr->height };
-	rbi->clearValueCount = 0;
+	rbi->clearValueCount = clearAtStart ? 2 : 0;
+	rbi->pClearValues = startValues;
+	clearAtStart = 0;
 	passDepth = depth == vr->ownDepth ? nil : depth;
 }
 
@@ -1310,8 +1320,26 @@ clearCamera(Camera *cam, RGBA *col, uint32 mode)
 	// (cameras are often cleared before BeginUpdate)
 	VkRasterData *prevTarget = wantTarget, *prevDepth = wantDepth;
 	cameraTarget(cam, &wantTarget, &wantDepth);
+	// a texture as a whole, and its pass has not begun: the pass begins with the clear
+	Rect r = getFramebufferRect(cam->frameBuffer);
+	if(wantTarget && !(passActive && passTarget == wantTarget && passDepth == wantDepth) &&
+	   r.x <= 0 && r.y <= 0 && r.x + r.w >= wantTarget->width && r.y + r.h >= wantTarget->height){
+		if(mode & Camera::CLEARIMAGE){
+			RGBAf colf;
+			convColor(&colf, col);
+			startValues[0].color = { { colf.red, colf.green, colf.blue, colf.alpha } };
+			clearAtStart |= 1;
+		}
+		startValues[1].depthStencil = { 1.0f, 0 };
+		if(mode & Camera::CLEARZ)
+			clearAtStart |= 2;
+		if((mode & Camera::CLEARSTENCIL) && (depthAspect() & VK_IMAGE_ASPECT_STENCIL_BIT))
+			clearAtStart |= 4;
+	}
+	bool wholeAtStart = clearAtStart != 0;
 	bool ok = vkBeginRendering();
-	if(ok)
+	clearAtStart = 0;
+	if(ok && !wholeAtStart)
 		clearCameraPass(cam, col, mode);
 	wantTarget = prevTarget;
 	wantDepth = prevDepth;
@@ -2125,7 +2153,13 @@ initVulkan(void)
 	openIm2D();
 	openIm3D();
 	vkPrewarmPipelines(nil);
+	// LCS: the encoder and its thread need the usual rounding, a game may have set another one
+	// (not with fegetround: on x86 that only knows the mode of the x87)
+	fenv_t floats;
+	fegetenv(&floats);
+	fesetenv(FE_DFL_ENV);
 	vkAstcInit();
+	fesetenv(&floats);
 	return 1;
 }
 

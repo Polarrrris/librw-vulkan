@@ -38,7 +38,8 @@ createBuffer(uint32 size, VkBufferUsageFlags usage, const void *data, VkBuffer *
 	VKCHECK(vmaCreateBuffer(vkGlobals.allocator, &bci, &aci, buf, alloc, &ai));
 	// TODO: memory that isn't host visible needs a staging copy
 	assert(ai.pMappedData);
-	memcpy(ai.pMappedData, data, size);
+	if(data)
+		memcpy(ai.pMappedData, data, size);
 	vmaFlushAllocation(vkGlobals.allocator, *alloc, 0, VK_WHOLE_SIZE);
 }
 
@@ -213,6 +214,65 @@ uploadVertices(InstanceDataHeader *header)
 		vkDeferDestroyBuffer(header->vk->vbuf, header->vk->valloc);
 	createBuffer(header->totalNumVertex*header->attribDesc[0].stride, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
 		header->vertexBuffer, &header->vk->vbuf, &header->vk->valloc);
+}
+
+// LCS: see rwgl3.h
+InstanceDataHeader*
+createInstanceData(PrimitiveType primType, AttribDesc *attribs, int32 numAttribs,
+	const void *vertices, int32 numVertices, const uint16 *indices, int32 numIndices)
+{
+	InstanceDataHeader *header = rwNewT(InstanceDataHeader, 1, MEMDUR_EVENT | ID_GEOMETRY);
+	memset(header, 0, sizeof(*header));
+	header->platform = PLATFORM_GL3;
+	header->numMeshes = 1;
+	header->primType = primType == PRIMTYPETRISTRIP ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+	header->totalNumVertex = numVertices;
+	header->totalNumIndex = numIndices;
+	header->numAttribs = numAttribs;
+	header->attribDesc = rwNewT(AttribDesc, numAttribs, MEMDUR_EVENT | ID_GEOMETRY);
+	memcpy(header->attribDesc, attribs, numAttribs*sizeof(AttribDesc));
+	header->inst = rwNewT(InstanceData, 1, MEMDUR_EVENT | ID_GEOMETRY);
+	memset(header->inst, 0, sizeof(InstanceData));
+	header->inst->numIndex = numIndices;
+	header->inst->numVertices = numVertices;
+	header->vk = rwNewT(VkGeoBuffers, 1, MEMDUR_EVENT | ID_GEOMETRY);
+	memset(header->vk, 0, sizeof(VkGeoBuffers));
+	header->vk->layout = vkRegisterVertexLayout(attribs, numAttribs);
+	createBuffer(numIndices*2, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, indices, &header->vk->ibuf, &header->vk->ialloc);
+	createBuffer(numVertices*attribs[0].stride, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, vertices, &header->vk->vbuf, &header->vk->valloc);
+	return header;
+}
+
+void
+destroyInstanceData(InstanceDataHeader *header)
+{
+	vkDeferDestroyBuffer(header->vk->vbuf, header->vk->valloc);
+	vkDeferDestroyBuffer(header->vk->ibuf, header->vk->ialloc);
+	rwFree(header->vk);
+	rwFree(header->attribDesc);
+	rwFree(header->inst);
+	rwFree(header);
+}
+
+static void
+updateBuffer(VmaAllocation alloc, uint32 offset, uint32 size, const void *data)
+{
+	VmaAllocationInfo ai;
+	vmaGetAllocationInfo(vkGlobals.allocator, alloc, &ai);
+	memcpy((uint8*)ai.pMappedData + offset, data, size);
+	vmaFlushAllocation(vkGlobals.allocator, alloc, offset, size);
+}
+
+void updateInstanceVertices(InstanceDataHeader *header, uint32 offset, uint32 size, const void *data) { updateBuffer(header->vk->valloc, offset, size, data); }
+void updateInstanceIndices(InstanceDataHeader *header, uint32 offset, uint32 size, const uint16 *data) { updateBuffer(header->vk->ialloc, offset, size, data); }
+
+void
+drawInstIndexedBy(InstanceDataHeader *header, InstanceDataHeader *indices, uint32 first, uint32 num)
+{
+	if(!vkBeginRendering())
+		return;
+	vkSetVertexBuffers(header->vk->vbuf, 0, indices->vk->ibuf, 0);
+	vkDraw((VkPrimitiveTopology)header->primType, header->vk->layout, num, first, true);
 }
 
 void

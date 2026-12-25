@@ -157,6 +157,8 @@ setUniform(int32 id, void *data)
 	uint32 size = u->num*slotSize(u->type);
 	uint8 *dst = uniformStorage(id, size);
 	if(size > uniCap[id]) size = uniCap[id];
+	if(uniBlock[id] < 0 && u->serialNum != 0 && memcmp(dst, data, size) == 0)
+		return;		// the draw can keep the block of the one before, see flushUniforms
 	memcpy(dst, data, size);
 	u->serialNum++;
 	if(uniBlock[id] >= 0)
@@ -234,9 +236,25 @@ vkResolveShaderUniforms(Shader *sh)
 	sd->resolvedUniforms = uniformRegistry.numUniforms;
 }
 
-void
-vkPackGenericUniforms(VkShaderData *sd, uint8 *dst)
+// another number whenever one of the shader's uniforms was changed: serial numbers only grow
+uint32
+vkGenericSerial(VkShaderData *sd)
 {
+	uint32 sum = 0;
+	for(GenericEntry &e : sd->entries)
+		if(e.reg >= 0)
+			sum += uniformRegistry.uniforms[e.reg].serialNum;
+	return sum;
+}
+
+void
+vkPackGenericUniforms(VkShaderData *sd, uint8 *out)
+{
+	// put together in normal memory: out may be on the card, where every write is slow
+	static std::vector<uint8> block;
+	if(block.size() < sd->blockSize)
+		block.resize(sd->blockSize);
+	uint8 *dst = block.data();
 	memset(dst, 0, sd->blockSize);
 	for(GenericEntry &e : sd->entries){
 		if(e.reg < 0)
@@ -249,9 +267,14 @@ vkPackGenericUniforms(VkShaderData *sd, uint8 *dst)
 		if(n > e.count) n = e.count;
 		uint32 sz = e.elemSize < slot ? e.elemSize : slot;
 		uint32 stride = e.stride ? e.stride : slot;
+		if(stride == slot && sz == slot){	// without gaps: all at once, this runs for every draw
+			memcpy(dst + e.offset, u->data, n*slot);
+			continue;
+		}
 		for(uint32 i = 0; i < n; i++)
 			memcpy(dst + e.offset + i*stride, (uint8*)u->data + i*slot, sz);
 	}
+	memcpy(out, dst, sd->blockSize);
 }
 
 /*

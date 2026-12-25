@@ -189,6 +189,23 @@ enum {
 // im2d shader) draws it, u_xform is set like for normal im2d
 void im2DRenderIndexedPrimitiveCustom(PrimitiveType primType, AttribDesc *attribs, int32 numAttribs,
 	void *vertices, int32 numVertices, void *indices, int32 numIndices);
+// LCS: static instance data with a vertex layout of your own and one InstanceData, not tied to a Geometry.
+// Draw with setupVertexInput and drawInst_simple
+InstanceDataHeader *createInstanceData(PrimitiveType primType, AttribDesc *attribs, int32 numAttribs,
+	const void *vertices, int32 numVertices, const uint16 *indices, int32 numIndices);
+void destroyInstanceData(InstanceDataHeader *header);
+// Buffers that are filled bit by bit (vertices and indices may be nil in createInstanceData), and the vertices of one with the indices of another: many parts as one draw.
+// What the card may still draw must not be overwritten. offset and size in bytes
+void updateInstanceVertices(InstanceDataHeader *header, uint32 offset, uint32 size, const void *data);
+void updateInstanceIndices(InstanceDataHeader *header, uint32 offset, uint32 size, const uint16 *data);
+void drawInstIndexedBy(InstanceDataHeader *header, InstanceDataHeader *indices, uint32 first, uint32 num);
+// LCS: blending changes only the color, the alpha of the source is written as it is
+void setAlphaReplace(bool32 enable);
+const char *vkCacheDir(void);
+extern float32 pipelineTime;	// LCS: ms spent on making pipelines since the start
+// Pipelines this game draws with, as tools/mkpipelist.py writes them from recorded runs: a thread
+// makes them before they are needed. Call it before Engine::start; the strings aren't copied.
+void setPipelineList(const char *const *lines, int32 numLines);
 // PS2 mode (RW_VK_PS2): size of the emulated frame buffer, false if the mode is off.
 // Screen coordinates are still those of the camera raster.
 bool32 ps2FrameSize(int32 *width, int32 *height);

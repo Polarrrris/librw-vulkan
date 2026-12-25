@@ -1,4 +1,5 @@
 // librw GL3 platform on Vulkan: render state, uniforms, shaders, pipelines, drawing.
+#include <chrono>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -101,6 +102,9 @@ getAlphaBlend(void)
 {
 	return rwStateCache.blendEnable;
 }
+
+static bool32 alphaReplace;
+void setAlphaReplace(bool32 enable) { alphaReplace = enable; }	// LCS: see rwgl3.h
 
 bool32 getAlphaTest(void) { return rwStateCache.alphaTestEnable; }
 
@@ -1026,6 +1030,7 @@ struct PipeKey
 	uint32 szfail : 4;
 	uint32 spass : 4;
 	uint32 noColor : 1;	// only writes depth
+	uint32 alphaReplace : 1;	// LCS
 };
 
 static uint64
@@ -1138,6 +1143,10 @@ createPipeline(const PipeDesc &desc)
 	cba.colorBlendOp = VK_BLEND_OP_ADD;
 	cba.srcAlphaBlendFactor = blendMap[k.src];
 	cba.dstAlphaBlendFactor = blendMap[k.dst];
+	if(k.alphaReplace){
+		cba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+		cba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+	}
 	cba.alphaBlendOp = VK_BLEND_OP_ADD;
 	cba.colorWriteMask = k.noColor ? 0 : 0xF;
 
@@ -1174,7 +1183,7 @@ struct PipeRecord
 	uint64 keyBits;		// PipeKey with shader and layout 0
 	AttribDesc attribs[16];
 };
-enum { PIPEREC_MAGIC = 0x50524b56, PIPEREC_VERSION = 1, MAX_PIPERECS = 8192 };	// "VKRP"
+enum { PIPEREC_MAGIC = 0x50524b56, PIPEREC_VERSION = 2, MAX_PIPERECS = 8192 };	// "VKRP"
 
 static std::vector<PipeRecord> pipeRecords;
 static bool pipeRecordsLoaded;
@@ -1200,7 +1209,17 @@ warmEnabled(void)
 	return on;
 }
 
-#include "vkpipelist.inc"	// pipeDefaults
+// the game's list
+static const char *const *pipeList;
+static int32 numPipeList;
+
+void
+setPipelineList(const char *const *lines, int32 numLines)
+{
+	pipeList = lines;
+	numPipeList = numLines;
+}
+
 static void loadPipeFile(void);
 
 static void
@@ -1210,8 +1229,9 @@ loadPipeRecords(void)
 	loadPipeFile();
 	if(!warmEnabled())
 		return;
-	// the shipped list: "shader-hash built-in-id key attributes", then six numbers each
-	for(const char *line : pipeDefaults){
+	// the game's list: "shader-hash built-in-id key attributes", then six numbers each
+	for(int32 n = 0; n < numPipeList; n++){
+		const char *line = pipeList[n];
 		PipeRecord r;
 		memset(&r, 0, sizeof(r));
 		unsigned long long hash, key;
@@ -1283,7 +1303,7 @@ recordPipeline(const PipeKey &k)
 
 /*
  * Pipelines made ahead by a thread of their own: the ones recorded in earlier runs and the
- * shipped list's. A draw that needs one early takes it from the queue and makes it itself, or
+ * game's list (setPipelineList). A draw that needs one early takes it from the queue and makes it itself, or
  * waits for the one being made. The thread also writes the cache files, which take long on an SD card.
  * RW_VK_WARM=0: as before, the recorded ones at the start and everything else in the frame that needs it.
  */
@@ -1545,6 +1565,7 @@ samplerKey(int stage)
 	return ts->filter | ts->addressingU<<4 | ts->addressingV<<8 | aniso<<12;
 }
 
+uint32 vkGenericSerial(VkShaderData *sd);	// vkshader.cpp
 static void
 flushUniforms(VkCommandBuffer cmd, VkShaderData *sd)
 {
@@ -1563,7 +1584,13 @@ flushUniforms(VkCommandBuffer cmd, VkShaderData *sd)
 		VkDescriptorSet set = VK_NULL_HANDLE;
 		bool restart = false;
 		bool generic = sd->generic && sd->blockSize;
-		if(generic){
+		static VkShaderData *packedShader;
+		static uint32 packedSerial;
+		uint32 serial = generic ? vkGenericSerial(sd) : 0;
+		// the block of the draw before is still bound and holds the same
+		if(generic && !(sd == packedShader && serial == packedSerial && boundUboSet != VK_NULL_HANDLE && boundUboSet == vkCurrentUboSet() && !uboOffsetsDirty)){
+			packedShader = sd;
+			packedSerial = serial;
 			// packed from the registry for every draw
 			VkBuffer buf;
 			VkDeviceSize off;
@@ -1622,6 +1649,7 @@ flushTextures(VkCommandBuffer cmd, int numStages)
 }
 
 static int32 lastDrawLayout = -1;
+float32 pipelineTime;	// LCS: see rwgl3.h
 
 static void
 drawPass(VkPrimitiveTopology topo, int32 layout, uint32 count, uint32 first, bool indexed)
@@ -1639,6 +1667,7 @@ drawPass(VkPrimitiveTopology topo, int32 layout, uint32 count, uint32 first, boo
 	if(k.blend){
 		k.src = rwStateCache.srcblend;
 		k.dst = rwStateCache.destblend;
+		k.alphaReplace = alphaReplace ? 1 : 0;
 	}
 	k.ztest = rwStateCache.ztest ? 1 : 0;
 	k.zwrite = rwStateCache.zwrite && gsTest != GSTEST_FAIL && !gsColorOnly ? 1 : 0;
@@ -1658,9 +1687,11 @@ drawPass(VkPrimitiveTopology topo, int32 layout, uint32 count, uint32 first, boo
 	VkPipeline p;
 	auto it = pipelines.find(key);
 	if(it == pipelines.end()){
-		p = warmFind(key);
+		const auto from = std::chrono::steady_clock::now();
+		p = warmFind(key);	// may wait for the thread
 		if(p == VK_NULL_HANDLE)
 			p = createPipeline(describePipeline(k));
+		pipelineTime += std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - from).count();
 		pipelines[key] = p;
 		recordPipeline(k);
 	}else
