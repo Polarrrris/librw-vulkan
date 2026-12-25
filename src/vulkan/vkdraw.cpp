@@ -1565,7 +1565,7 @@ samplerKey(int stage)
 	return ts->filter | ts->addressingU<<4 | ts->addressingV<<8 | aniso<<12;
 }
 
-uint32 vkGenericSerial(VkShaderData *sd);	// vkshader.cpp
+uint32 vkGenericSerial(VkShaderData *sd, const uint32 *blockWrites);	// vkshader.cpp
 static void
 flushUniforms(VkCommandBuffer cmd, VkShaderData *sd)
 {
@@ -1586,7 +1586,8 @@ flushUniforms(VkCommandBuffer cmd, VkShaderData *sd)
 		bool generic = sd->generic && sd->blockSize;
 		static VkShaderData *packedShader;
 		static uint32 packedSerial;
-		uint32 serial = generic ? vkGenericSerial(sd) : 0;
+		static uint32 blockWrites[UB_NUM];
+		uint32 serial = generic ? vkGenericSerial(sd, blockWrites) : 0;
 		// the block of the draw before is still bound and holds the same
 		if(generic && !(sd == packedShader && serial == packedSerial && boundUboSet != VK_NULL_HANDLE && boundUboSet == vkCurrentUboSet() && !uboOffsetsDirty)){
 			packedShader = sd;
@@ -1615,6 +1616,7 @@ flushUniforms(VkCommandBuffer cmd, VkShaderData *sd)
 			}
 			memcpy(dst, data[i], sizes[i]);
 			uniformDirty[i] = false;
+			blockWrites[i]++;
 			uboOffsets[i] = off;
 			uboOffsetsDirty = true;
 		}

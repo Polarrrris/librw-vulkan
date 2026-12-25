@@ -236,14 +236,22 @@ vkResolveShaderUniforms(Shader *sh)
 	sd->resolvedUniforms = uniformRegistry.numUniforms;
 }
 
-// another number whenever one of the shader's uniforms was changed: serial numbers only grow
+// another number whenever one of the shader's uniforms was changed: serial numbers only grow.
+// The engine writes its own (alpha reference, fog, matrices ..) into their blocks without a number, so those count
+// by block: blockWrites is how often the block went to the card, a dirty one goes with this draw
 uint32
-vkGenericSerial(VkShaderData *sd)
+vkGenericSerial(VkShaderData *sd, const uint32 *blockWrites)
 {
-	uint32 sum = 0;
+	uint32 sum = 0, blocks = 0;
 	for(GenericEntry &e : sd->entries)
-		if(e.reg >= 0)
+		if(e.reg >= 0){
 			sum += uniformRegistry.uniforms[e.reg].serialNum;
+			if(uniBlock[e.reg] >= 0)
+				blocks |= 1<<uniBlock[e.reg];
+		}
+	for(int i = 0; i < UB_NUM; i++)
+		if(blocks & 1<<i)
+			sum += blockWrites[i] + (uniformDirty[i] ? 1 : 0);
 	return sum;
 }
 
