@@ -13,11 +13,19 @@ layout(location = 5) in uvec4 in_bones;
 #endif
 layout(location = 7) in vec2 in_tex1;
 
+// a pass over the same mesh meets the same depths
+invariant gl_Position;
 layout(location = 0) out vec4 v_color;
 layout(location = 1) out vec2 v_tex0;
 layout(location = 2) out vec3 v_env;
 layout(location = 3) out vec3 v_specular;
 layout(location = 4) out float v_fog;
+#ifdef GS
+// Interpolated on the screen, as the GS does; v_clip.x goes over to the true values where the console's VU would have
+// cut the triangle at the view's edge (header_vs.glsl)
+layout(location = 5) out vec4 v_colorP;
+layout(location = 6) out vec2 v_clip;
+#endif
 
 void
 main(void)
@@ -51,7 +59,7 @@ main(void)
 		if(SPECULAR)
 			light += u_specularDirection.w*ambient +
 				max(dot(u_specularDirection.xyz, normal), 0.0)*u_specularColor.w*u_diffuse.rgb;
-		color = vec4(clamp(light, 0.0, 1.0), u_diffuse.a);
+		color = vec4(clamp(light, 0.0, 1.0 + u_emissive.w), u_diffuse.a);
 	}
 	v_color = color;
 
@@ -60,7 +68,21 @@ main(void)
 		v_tex0 = vec2(dot(vec3(in_tex0, 1.0), u_textureU.xyz), dot(vec3(in_tex0, 1.0), u_textureV.xyz));
 
 	v_env = vec3(0.0, 0.0, 1.0);
-	if(ENV_NORMAL || ENV_TEXCOORD) {
+	if(CONSOLE_PASS) {
+		// As the console's vehicle program: a colour for the whole mesh, and the map where the camera-space
+		// normal (z into the screen) points, moved by the second coordinates; or where the light is reflected
+		// to, and only at the vertices that reflect it towards the viewer.
+		vec3 way = mat3(u_view)*normal*vec3(1.0, 1.0, -1.0);
+		v_color = vec4(u_envCombine.xxx, 0.0);
+		if(u_envCombine.y > 0.5) {
+			vec3 l = mat3(u_view)*u_specularDirection.xyz*vec3(1.0, 1.0, -1.0);
+			way = l - 2.0*dot(way, l)*way;
+			if(way.z >= 0.0)
+				v_color = vec4(0.0);
+		}
+		v_env = vec3(dot(vec4(way, 1.0), u_envU) + in_tex1.x*u_envW.x,
+			dot(vec4(way, 1.0), u_envV) + in_tex1.y*u_envW.y, 1.0);
+	} else if(ENV_NORMAL || ENV_TEXCOORD) {
 		// D3D9's camera space looks down +z.
 		vec4 coord = ENV_TEXCOORD ? vec4(in_tex1, 1.0, 1.0) :
 			vec4(mat3(u_view)*normal*vec3(1.0, 1.0, -1.0), 1.0);
@@ -80,4 +102,10 @@ main(void)
 	// Not clamped here: a triangle that reaches nearer than the fog's start would be fogged all over.
 	v_fog = FOG ? (position.w - u_fog.x)*u_fog.y : 0.0;
 	gl_Position = vec4(position.xy, (position.z + position.w)*0.5, position.w);
+#ifdef GS
+	v_fog = clamp(v_fog, 0.0, 1.0);
+	v_colorP = v_color;
+	v_clip = vec2(gl_Position.w <= 0.0 || gl_Position.z < 0.0 ? 1.0 :
+		clamp((max(abs(position.x), abs(position.y))/position.w - 1.0)*2.0, 0.0, 1.0), v_fog);
+#endif
 }

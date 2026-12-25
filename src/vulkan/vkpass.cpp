@@ -120,7 +120,7 @@ void afterCopy(VkCommandBuffer cmd)
 void rwvkDynamic(VkCommandBuffer cmd, VkExtent2D size, const RwvkDynamic *s)
 {
     const auto *v = s->viewport;
-    VkViewport viewport = {float(v[0]), float(v[1]), float(v[2]), float(v[3]), 0, 1};
+    VkViewport viewport = {v[0] + s->shift[0], v[1] + s->shift[1], float(v[2]), float(v[3]), 0, 1};
     auto scissor = clipped(size, s->clip ? s->scissor : nullptr);
     vkCmdSetViewport(cmd, 0, 1, &viewport);
     vkCmdSetScissor(cmd, 0, 1, &scissor);

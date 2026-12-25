@@ -23,7 +23,7 @@ enum RwvkOp : uint32_t {
     RWVK_TEXTURE, RWVK_STATE, RWVK_SET_SAMPLER,
     RWVK_INIT_TEXTURE, RWVK_DELETE_TEXTURE, RWVK_MIP, RWVK_BORROW_MIP, RWVK_COPY_BACK,
     RWVK_CREATE_TARGET, RWVK_DELETE_TARGET, RWVK_SELECT_TARGET, RWVK_VIEWPORT, RWVK_CLEAR,
-    RWVK_PRESENT, RWVK_READBACK
+    RWVK_PRESENT, RWVK_READBACK, RWVK_PICTURE, RWVK_CONSOLE_PASS
 };
 enum RwvkSamplerKey : uint32_t { RWVK_WRAP, RWVK_FILTER, RWVK_ANISO };
 struct RwvkSampling { void *texture; RwvkSamplerKey key; uint32_t a, b; };
@@ -35,6 +35,20 @@ struct RwvkViewport { int32_t x, y; uint32_t width, height; };
 // Bottom-origin target pixels, copied with the clear. All zero means the full target.
 struct RwvkClear { uint32_t flags; float color[4], depth; int32_t stencil; int32_t rect[4]; };
 struct RwvkReadback { void *pixels; uint32_t x, y, width, height; };
+// What the PS2 version of San Andreas does with the finished scene, one record a pass (hosted/console.cpp). In the
+// console's 640x448 pixels from the top left, and its scale for colours: 128 is 1.0.
+enum RwvkConsoleKind : uint32_t { RWVK_CONSOLE_FILTER, RWVK_CONSOLE_GLOW, RWVK_CONSOLE_HAZE, RWVK_CONSOLE_KINDS };
+constexpr uint32_t RWVK_CONSOLE_SPRITES = 180;
+constexpr int32_t RWVK_CONSOLE_WIDTH = 640, RWVK_CONSOLE_HEIGHT = 448;
+struct RwvkConsolePass {
+    RwvkConsoleKind kind;
+    int32_t color1[3], color2[3]; // The filter's: scene*color1 + scene*color2*strength.
+    int32_t limit;                // The glow's: twice the scene less this much, times strength.
+    int32_t strength;             // Of color2, of the glow, or of the haze.
+    int32_t size[4];              // The haze's sprites, and the piece of the scene that each shows. In pixels.
+    uint32_t count;
+    int16_t sprites[RWVK_CONSOLE_SPRITES][4]; // Left and top of both.
+};
 // The consumer adopts host wrappers with their concrete destructors. Target
 // colour is a non-owning sampler alias and dies with its parent, never alone.
 enum RwvkOwner : uint32_t { RWVK_IMAGE, RWVK_TARGET, RWVK_OWNER_COUNT };
@@ -90,13 +104,15 @@ struct RwvkDispatch {
     void (*clear)(const RwvkClear *);
     void (*present)();
     void (*readback)(const RwvkReadback *);
+    void (*picture)(uint32_t begin); // 1: the picture begins, 0: it ends.
+    void (*consolePass)(const RwvkConsolePass *);
 };
 enum RwvkMeshChange { RWVK_MESH_BLOCK_CHANGED = 1, RWVK_MESH_BONES_CHANGED = 2 };
 #define RWVK_STREAM_API __attribute__((visibility("default")))
 extern "C" {
 // The number names the interface: a mismatched pair fails to link.
-RWVK_STREAM_API RwvkStream *rwvkStreamOpenV6(uint32_t capacity);
-static inline RwvkStream *rwvkStreamOpen(uint32_t capacity) { return rwvkStreamOpenV6(capacity); }
+RWVK_STREAM_API RwvkStream *rwvkStreamOpenV8(uint32_t capacity);
+static inline RwvkStream *rwvkStreamOpen(uint32_t capacity) { return rwvkStreamOpenV8(capacity); }
 // Consumer-only, also usable on the context thread after the worker joins.
 RWVK_STREAM_API bool rwvkStreamAdopt(RwvkStream *, RwvkOwner, void *object, RwvkDestroy destroy,
                                     void *colour = nullptr);

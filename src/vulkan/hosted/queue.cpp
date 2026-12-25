@@ -24,7 +24,7 @@ unsigned long long rwvk::hosted::Nanoseconds()
 static const RwvkDispatch dispatch = {
     rwvk::hosted::RenderState, rwvk::hosted::BindTexture, rwvk::hosted::DrawScreen, rwvk::hosted::DrawMesh, rwvk::hosted::PrepareMesh, rwvk::hosted::UploadGeometry,
     rwvk::hosted::ReleaseGeometry, rwvk::hosted::InitTexture, rwvk::hosted::UploadMip, rwvk::hosted::CopyBack, rwvk::hosted::CreateTarget, rwvk::hosted::SelectTarget,
-    rwvk::hosted::SetViewport, rwvk::hosted::Clear, rwvk::hosted::Present, rwvk::hosted::Readback};
+    rwvk::hosted::SetViewport, rwvk::hosted::Clear, rwvk::hosted::Present, rwvk::hosted::Readback, rwvk::hosted::Picture, rwvk::hosted::ConsolePass};
 
 bool rwvk::hosted::OpenQueue()
 {

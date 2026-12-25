@@ -2,7 +2,11 @@
 #pragma once
 #include "vkworld.h"
 
-enum { RWVK_SCREEN_TEXTURED = 1, RWVK_SCREEN_ALPHA_TEST = 2, RWVK_SCREEN_VARIANTS = 4 };
+enum {
+    RWVK_SCREEN_TEXTURED = 1, RWVK_SCREEN_ALPHA_TEST = 2,
+    RWVK_SCREEN_GS = 4, // With the PlayStation 2's whole-number maths.
+    RWVK_SCREEN_VARIANTS = 8
+};
 
 // The std140 block at binding 0. Texture zero is binding 1. A position maps
 // to clip space as xyz*scale + offset, with depth 0..1 and W one. Fog alpha

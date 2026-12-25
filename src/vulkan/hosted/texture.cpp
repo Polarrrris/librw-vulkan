@@ -143,7 +143,7 @@ static VkImageLayout ReadLayout(const RwvkTexture *t)
     return t->format == RWVK_TARGET_COLOR ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 }
 
-Image &TargetColor() { return currentTarget ? currentTarget->color.image : BackBuffer(); }
+Image &TargetColor() { return currentTarget ? currentTarget->color.image : FrameColor(); }
 
 void OpenTextures()
 {
@@ -311,7 +311,7 @@ void SelectTarget(void *handle)
 {
     if (handle != currentTarget) EndRendering();
     currentTarget = static_cast<RwvkTarget *>(handle);
-    const Image &color = TargetColor();
+    const Image &color = currentTarget ? currentTarget->color.image : BackBuffer();
     const RwvkViewport whole = {0, 0, color.width, color.height};
     SetViewport(&whole);
 }
@@ -324,9 +324,12 @@ void CopyBack(const RwvkBlitRect *copy)
     vkGetPhysicalDeviceFormatProperties(physicalDevice, t->image.format, &support);
     if (!(support.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT)) return;
     ResolveBack();
-    const Image &back = BackBuffer();
+    const Image &back = FrameColor();
+    int32_t rect[8];
+    memcpy(rect, copy->rect, sizeof(rect));
+    ToFrame(rect, true);
     VkImageBlit blit = {};
-    if (!rwvkClipBlit(copy->rect, {back.width, back.height}, {t->image.width, t->image.height}, &blit)) return;
+    if (!rwvkClipBlit(rect, {back.width, back.height}, {t->image.width, t->image.height}, &blit)) return;
     EndRendering();
     if (t->image.layout != VK_IMAGE_LAYOUT_GENERAL) Transition(t->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     rwvkBlit(Cmd(), back.image, t->image.image, t->image.layout, &blit);
@@ -344,7 +347,10 @@ void Clear(const RwvkClear *c)
     }
     if (!aspects && !(c->flags & RWVK_CLEAR_COLOR)) return;
     BeginRendering();
-    rwvkClearTarget(Cmd(), {color.width, color.height}, c->rect[2] ? c->rect : NULL,
+    int32_t rect[4];
+    memcpy(rect, c->rect, sizeof(rect));
+    if (!currentTarget) ToFrame(rect, false);
+    rwvkClearTarget(Cmd(), {color.width, color.height}, c->rect[2] ? rect : NULL,
                     c->flags & RWVK_CLEAR_COLOR ? c->color : NULL, aspects, c->depth, c->stencil);
 }
 } } // namespace rwvk::hosted

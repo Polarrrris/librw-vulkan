@@ -134,6 +134,8 @@ bool Check(VkResult result, const char *what)
     return false;
 }
 
+} // namespace
+
 VkSampler MakeSampler(VkFilter filter)
 {
     VkSamplerCreateInfo info = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
@@ -145,11 +147,13 @@ VkSampler MakeSampler(VkFilter filter)
     return sampler;
 }
 
+namespace {
 // the count of samples the back buffer takes: PC's Antialiasing's, or with Smooth Gradients' 16-bit back buffer
 // the largest it has that isn't more
 VkSampleCountFlagBits WantedSamples()
 {
-    unsigned samples = Settings().samples;
+    const RwvkSettings now = Settings();
+    unsigned samples = now.ps2.enabled ? 1 : now.samples;
     while (highPrecision && samples > 1 && !(highPrecisionSampleCounts & samples))
         samples >>= 1;
     return (VkSampleCountFlagBits)samples;
@@ -160,7 +164,8 @@ VkSampleCountFlagBits WantedSamples()
 // (the back buffer by MakeBackBuffer, after)
 void TakeSmoothGradients()
 {
-    bool wanted = Settings().smoothGradients;
+    const RwvkSettings now = Settings();
+    bool wanted = now.smoothGradients && !now.ps2.enabled;
     bool wantedHigh = wanted && highPrecisionSupported;
     if (wanted != smooth && host.trace)
     {
@@ -587,7 +592,10 @@ void ResolveBack()
 
 void Readback(const RwvkReadback *r)
 {
-    if (!currentTarget) ResolveBack();
+    if (!currentTarget) {
+        EndPicture();
+        ResolveBack();
+    }
     ReadBack(TargetColor(), r->x, r->y, r->width, r->height, r->pixels);
 }
 
@@ -596,6 +604,7 @@ void Present()
     if (host.trace && frameNumber % 600 == 0)
         fprintf(stderr, "renderer: %.1f MB in %u textures\n", textureBytes / 1048576.0, textureCount);
     Cmd();
+    EndPicture();
     EndRendering();
     ResolveBack();
     // The host's screenshot: the back buffer as the game drew it, or the window's image as it's presented, scaled and
@@ -621,7 +630,7 @@ void Present()
     UpdateGammaTable();
     // They stay as they are until this swap is done: the game's thread waits for it before the next one's.
     const RwvkSettings now = Settings();
-    uint32_t post = (now.fxaa ? uint32_t(RWVK_POST_FXAA) : 0) | (smooth ? uint32_t(RWVK_POST_SMOOTH) : 0);
+    uint32_t post = (now.fxaa && !now.ps2.enabled ? uint32_t(RWVK_POST_FXAA) : 0) | (smooth ? uint32_t(RWVK_POST_SMOOTH) : 0);
     if (!PostPipeline(post)) post = 0;
     if (post & RWVK_POST_SMOOTH)
         UpdateSmoothTable();

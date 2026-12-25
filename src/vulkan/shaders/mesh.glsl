@@ -12,6 +12,8 @@ const bool MATERIAL_COLOR = (FLAGS & 0x080u) != 0u;
 const bool TEXTURE_MATRIX = (FLAGS & 0x100u) != 0u;
 const bool ENV_NORMAL     = (FLAGS & 0x200u) != 0u;
 const bool ENV_TEXCOORD   = (FLAGS & 0x400u) != 0u;
+// Both: one of the PlayStation 2's own passes over a car, stage 1 alone (RWVK_STAGE_CONSOLE_PASS)
+const bool CONSOLE_PASS   = (FLAGS & 0x600u) == 0x600u;
 const bool SPECULAR       = (FLAGS & 0x800u) != 0u;
 const bool FOUR_WEIGHTS   = (FLAGS & 0x2000u) != 0u;
 const uint LIGHTS         = (FLAGS >> 14) & 7u;
@@ -21,7 +23,7 @@ layout(std140, set = 0, binding = 0) uniform Mesh {
 	mat4 u_view;
 	mat4 u_world;
 	vec4 u_ambientLight;	// w: alpha reference
-	vec4 u_emissive;
+	vec4 u_emissive;	// w: how far over 1 the light may go
 	vec4 u_ambient;
 	vec4 u_diffuse;
 	vec4 u_lightDirection[7];

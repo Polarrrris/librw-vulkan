@@ -21,7 +21,9 @@ enum : uint32_t {
     RWVK_MESH_SKIN4 = 1u << 13,
     RWVK_MESH_LIGHT_SHIFT = 14,
     RWVK_MESH_LIGHTS = 7u << RWVK_MESH_LIGHT_SHIFT,
-    RWVK_MESH_FLAGS = (1u << 17) - 1,
+    RWVK_MESH_GS = 1u << 17,            // The PlayStation 2's Graphics Synthesizer: its whole-number maths, with
+                                        // colour and fog linear on the screen, and its alpha test.
+    RWVK_MESH_FLAGS = (1u << 18) - 1,
     RWVK_MESH_ENV = RWVK_MESH_ENV_NORMAL | RWVK_MESH_ENV_TEXCOORD,
     RWVK_MESH_SKIN = RWVK_MESH_SKIN3 | RWVK_MESH_SKIN4
 };
@@ -33,7 +35,10 @@ enum RwvkMeshStage {
     RWVK_STAGE_MODULATE, RWVK_STAGE_MODULATE2X, RWVK_STAGE_MODULATE_ALPHA,
     RWVK_STAGE_BLEND_ALPHA, // mix(texture, map, map.a)*diffuse
     RWVK_STAGE_MODULATE_PASS, // map*diffuse alone
-    RWVK_STAGE_BUMP         // (texture*(1 - texture.a) + map*map.a)*diffuse
+    RWVK_STAGE_BUMP,        // (texture*(1 - texture.a) + map*map.a)*diffuse
+    RWVK_STAGE_CONSOLE_PASS // With both RWVK_MESH_ENV flags: the map alone, nearest, to be added; combine.x the
+                            // colour (1: 128), combine.y 1 at the reflection of the light that shines along
+                            // specularDirection, and the second coordinates come in by env.w's x and y.
 };
 
 // The std140 block at binding 0. Matrices are column major. Texture n is binding n+1.

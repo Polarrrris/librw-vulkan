@@ -99,7 +99,8 @@ void WarmPrograms()
 
 void DrawScreen(const RwvkScreen *draw)
 {
-    screenProgram = ScreenProgram(draw->flags);
+    screenProgram = ScreenProgram(draw->flags | (ConsoleMath() ? uint32_t(RWVK_SCREEN_GS) : 0));
+    ConsoleViewport(false); // 2D is Direct3D 9's, whose pixels are where the console has them.
     const uint32_t vertices = draw->vertexCount * RWVK_SCREEN_VERTEX, indices = draw->indexCount * 2;
     const RwvkSlice block = Allocate(sizeof(draw->block), properties.limits.minUniformBufferOffsetAlignment);
     memcpy(block.mapped, &draw->block, sizeof(draw->block));
@@ -118,7 +119,15 @@ void DrawMesh(const RwvkMesh *draw, uint32_t changed)
         VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN};
     if (changed & RWVK_MESH_BLOCK_CHANGED) changedBlocks[0] = changedBlocks[1] = true;
     if (changed & RWVK_MESH_BONES_CHANGED) changedBlocks[1] = true;
-    const Program *program = MeshProgram(draw->flags);
+    // The console tests every model's alpha, and only the depth is what the test decides about.
+    const RwvkRenderState &now = State();
+    uint32_t flags = draw->flags;
+    if (ConsoleMath()) {
+        flags |= RWVK_MESH_GS;
+        if (ConsoleAlphaTest() && now.blend && now.depthTest && now.depthWrite) flags |= RWVK_MESH_ALPHA_TEST;
+    }
+    const Program *program = MeshProgram(flags);
+    ConsoleViewport(ConsoleMath());
     const Geometry *stored = static_cast<const Geometry *>(draw->geometry);
     if (!program || (stored && !stored->buffer)) {
         fprintf(stderr, "rwvk: rejected mesh draw %05x\n", draw->flags);
@@ -170,15 +179,36 @@ void DrawMesh(const RwvkMesh *draw, uint32_t changed)
         return;
     }
     changedBlocks[skin] = false;
-    if (!PrepareDraw(*program, topology[draw->primitive - 1], strides, formats, meshBlocks[skin].descriptor)) return;
+    const VkPrimitiveTopology primitive = topology[draw->primitive - 1];
+    if (!PrepareDraw(*program, primitive, strides, formats, meshBlocks[skin].descriptor)) return;
     const RwvkStreams bindings = {RWVK_IN_COUNT, buffers, offsets};
     const bool indexed = draw->indexCount != 0;
     if (!rwvkWorldDraw(World(), Cmd(), &bindings, indexed ? source : VkBuffer(VK_NULL_HANDLE), indexed ? indices : 0, 0,
                        indexed ? draw->indexCount : draw->vertexCount, false))
         fprintf(stderr, "rwvk: rejected mesh draw\n");
+
+    // The PS2 draws the pixels that fail the alpha test too, and only leaves the depth alone. Those that passed have
+    // written theirs just now, so nearer than the depth is what they left out.
+    const RwvkRenderState before = State();
+    if (!ConsoleAlphaTest() || !(flags & RWVK_MESH_ALPHA_TEST) || !before.blend || !before.depthTest ||
+        !before.depthWrite || (before.depthOp != VK_COMPARE_OP_LESS_OR_EQUAL && before.depthOp != VK_COMPARE_OP_LESS))
+        return;
+    const Program *rest = MeshProgram(flags & ~uint32_t(RWVK_MESH_ALPHA_TEST));
+    if (!rest) return;
+    RwvkRenderState *state = RenderState(true);
+    state->depthWrite = false;
+    state->depthOp = VK_COMPARE_OP_LESS;
+    if (PrepareDraw(*rest, primitive, strides, formats, meshBlocks[skin].descriptor))
+        rwvkWorldDraw(World(), Cmd(), &bindings, indexed ? source : VkBuffer(VK_NULL_HANDLE), indexed ? indices : 0, 0,
+                      indexed ? draw->indexCount : draw->vertexCount, false);
+    *RenderState(true) = before;
 }
 
-void PrepareMesh(uint32_t flags) { MeshProgram(flags); }
+void PrepareMesh(uint32_t flags)
+{
+    MeshProgram(flags);
+    if (Settings().ps2.enabled) MeshProgram(flags | RWVK_MESH_GS);
+}
 
 void *NewGeometry() { return new Geometry(); }
 

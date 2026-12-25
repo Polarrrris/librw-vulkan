@@ -16,5 +16,9 @@ gen spv_screen_fs     screen.frag
 gen spv_screen_tex_fs screen.frag -DTEXTURED
 gen spv_screen_at_fs  screen.frag -DALPHA_TEST
 gen spv_screen_tex_at_fs screen.frag -DTEXTURED -DALPHA_TEST
+gen spv_screen_gs_fs  screen.frag -DGS
+gen spv_screen_tex_gs_fs screen.frag -DTEXTURED -DGS
+gen spv_screen_at_gs_fs screen.frag -DALPHA_TEST -DGS
+gen spv_screen_tex_at_gs_fs screen.frag -DTEXTURED -DALPHA_TEST -DGS
 mv $TMP/out ../vkscreen.inc
 rm -rf $TMP

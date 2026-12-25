@@ -61,6 +61,7 @@ bool CreateStaticBuffer(VkBuffer *, const void *, VkDeviceSize, VkBufferUsageFla
 void DestroyBuffer(VkBuffer);
 Image &BackBuffer();            // Its resolve, up to date after ResolveBack.
 void ResolveBack();
+VkSampler MakeSampler(VkFilter);
 VkSampleCountFlagBits BackSamples();
 VkFormat ColorFormat();         // The back buffer's and the targets', for every pipeline.
 
@@ -74,8 +75,23 @@ void PrepareTextures(uint32_t slots); // Before the rendering that samples them.
 void TextureDescriptor(uint32_t slot, VkDescriptorImageInfo &);
 void SetTargetFormat(VkFormat);
 
+// picture.cpp
+void Picture(uint32_t begin);
+void EndPicture();
+Image &FrameColor();            // What the game takes for the back buffer: the picture's scene, or the back buffer.
+void ToFrame(int32_t *rect, bool corners); // From the back buffer's pixels: x, y, width, height, or two corners.
+bool ConsoleAlphaTest();
+bool InPicture();               // Between its begin and its end, and it has a scene.
+bool ConsoleMath();             // What's drawn now goes into the scene: with the GS's maths.
+VkSampler PictureSampler();     // Linear.
+void DrawPictureTo(Image *);    // In place of the scene, until NULL gives it back. Outside a rendering.
+
+// console.cpp
+void ConsolePass(const RwvkConsolePass *);
+
 // pipelines.cpp
 void InvalidateState();         // A new command buffer.
+void ConsoleViewport(bool on);  // 3D as the GS has it: pixels are sampled at their top left corner.
 const RwvkRenderState &State();
 // Binds the pipeline for the target, the dynamic state, the block and the textures.
 bool PrepareDraw(const Program &, VkPrimitiveTopology, const uint32_t *strides, const VkFormat *formats,
