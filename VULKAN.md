@@ -45,7 +45,7 @@ system, SDL's kmsdrm video driver makes it with `VK_KHR_display`.
 | Framebuffer access | `RenderFast` framebuffer copies; camera raster lock (framebuffer readback) |
 | Texture formats | DXT1/3/5 as BC formats when the GPU supports them, else as ASTC when it supports that; everything else RGBA8 |
 | Quality settings | anisotropic filtering, MSAA (`DEVICESETMULTISAMPLINGLEVELS`) |
-| Pipelines | the driver's pipeline cache is kept on disk; pipelines used before, and a shipped list's, are created by a background thread |
+| Pipelines | the driver's pipeline cache is kept on disk; pipelines used before, and the game's list, are created by a background thread |
 | ASTC | textures are transcoded to ASTC 4x4 in the background and cached on disk (see below) |
 | GL3 shader API | see below |
 
@@ -104,9 +104,10 @@ It is made of parts that can be used on their own by a host with its own Vulkan 
 
 ### Pipelines
 
-`src/vulkan/vkpipelist.inc` lists pipelines recorded in earlier runs of the games
-(`tools/mkpipelist.py` makes it from their `pipelines.keys`). Entries whose shader a game
-doesn't have are skipped. A draw that needs a pipeline before the background thread got to
+A game can bring a list of the pipelines it draws with: `tools/mkpipelist.py` makes one from the
+`pipelines.keys` of recorded runs, and `setPipelineList` in `rwgl3.h` hands it over before
+`Engine::start`. The library has none of its own. Entries whose shader doesn't exist are skipped.
+A draw that needs a pipeline before the background thread got to
 it makes it itself.
 
 ### PS2 mode
