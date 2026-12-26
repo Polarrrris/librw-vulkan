@@ -493,7 +493,11 @@ vkCacheDir(void)
 	if(d == nil)
 		d = "vkcache";
 	if(!made){
+#ifdef _WIN32
+		mkdir(d);
+#else
 		mkdir(d, 0755);
+#endif
 		made = true;
 	}
 	return d;

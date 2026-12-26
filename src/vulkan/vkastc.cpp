@@ -19,8 +19,12 @@
 #include <condition_variable>
 #include <atomic>
 #include <unistd.h>
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <sys/resource.h>
 #include <sys/syscall.h>
+#endif
 
 #include "../rwbase.h"
 #include "../rwerror.h"
@@ -238,7 +242,11 @@ static void
 workerMain(void)
 {
 	// stay out of the game's way
+#ifdef _WIN32
+	SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+#else
 	setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), 15);
+#endif
 	for(;;){
 		Job *j;
 		{

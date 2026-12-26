@@ -80,7 +80,11 @@ void OpenCache()
     enabled = place != NULL;
     if (enabled) {
         const std::string folder = place;
+#ifdef _WIN32
+        mkdir(folder.c_str());
+#else
         mkdir(folder.c_str(), 0755);
+#endif
         char name[64];
         snprintf(name, sizeof(name), "/pipelines-%04x-%04x-", properties.vendorID, properties.deviceID);
         cachePath = folder + name;

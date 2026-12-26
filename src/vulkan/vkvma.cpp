@@ -1,5 +1,10 @@
 // Vulkan Memory Allocator implementation
 #include <stdlib.h>
+#ifdef _WIN32
+#include <malloc.h>
+#define VMA_SYSTEM_ALIGNED_MALLOC(size, alignment) _aligned_malloc((size), (alignment))
+#define VMA_SYSTEM_ALIGNED_FREE(ptr) _aligned_free(ptr)
+#else
 static void*
 rwvk_aligned_alloc(size_t alignment, size_t size)
 {
@@ -12,6 +17,7 @@ rwvk_aligned_alloc(size_t alignment, size_t size)
 }
 #define VMA_SYSTEM_ALIGNED_MALLOC(size, alignment) rwvk_aligned_alloc((alignment), (size))
 #define VMA_SYSTEM_ALIGNED_FREE(ptr) free(ptr)
+#endif
 #define VMA_IMPLEMENTATION
 #define VMA_STATIC_VULKAN_FUNCTIONS 1
 #define VMA_DYNAMIC_VULKAN_FUNCTIONS 0
