@@ -38,7 +38,7 @@ static const char *bloomSource =
 "	fragColor = vec4(sum / 255.0, 1.0);\n"
 "}\n";
 
-static const char *finalSource =
+static const char *finalSource =	// ADDED: a shader of its own, so that games without it have no more work than before
 "uniform highp vec4 u_ps2Final[5];\n"	// three layers: move, factor; colour of the layers; colour and factor of the picture before
 "uniform highp sampler2D tex0;\n"
 "uniform highp sampler2D tex1;\n"
@@ -50,13 +50,16 @@ static const char *finalSource =
 "		highp vec3 layer = floor(textureLod(tex0, v_uv - u_ps2Final[i].xy, 0.0).rgb * 255.0 * u_ps2Final[3].rgb + 0.002);\n"
 "		c += floor((layer - c) * u_ps2Final[i].z + 0.002);\n"
 "	}\n"
+"#ifdef ADDED\n"
+"	c = min(c + floor(textureLod(tex0, v_uv, 0.0).rgb * 255.0 * u_ps2Added[0].rgb + 0.002), 255.0);\n"
+"#endif\n"
 "	c += floor((floor(textureLod(tex1, v_uv, 0.0).rgb * 255.0 * u_ps2Final[4].rgb + 0.002) - c) * u_ps2Final[4].a + 0.002);\n"
 "	fragColor = vec4(c / 255.0, 0.0);\n"
 "}\n";
 
 static uint32 effects = PS2FX_ALL;
-static Shader *bloomShader, *finalShader;
-static int32 u_ps2Bloom, u_ps2Final;
+static Shader *bloomShader, *finalShader, *addedShader;
+static int32 u_ps2Bloom, u_ps2Final, u_ps2Added;
 static Texture *beforeName;	// only a name for the picture before, which belongs to the game
 
 static uint32
@@ -70,9 +73,9 @@ void setPS2Effects(uint32 wanted) { effects = fromEnvironment(wanted & PS2FX_ALL
 uint32 getPS2Effects(void) { return effects; }
 
 static Shader*
-makeShader(const char *fragment)
+makeShader(const char *fragment, const char *defines = nil)
 {
-	const char *vs[] = { shaderDecl, vertexSource, nil }, *fs[] = { shaderDecl, fragment, nil };
+	const char *vs[] = { shaderDecl, vertexSource, nil }, *fs[] = { shaderDecl, defines ? defines : fragment, defines ? fragment : nil, nil };
 	return Shader::create(vs, fs);
 }
 
@@ -82,10 +85,12 @@ openPS2Effects(void)
 	effects = fromEnvironment(effects);
 	u_ps2Bloom = registerUniform("u_ps2Bloom", UNIFORM_VEC4, 3);
 	u_ps2Final = registerUniform("u_ps2Final", UNIFORM_VEC4, 5);
+	u_ps2Added = registerUniform("u_ps2Added", UNIFORM_VEC4, 1);
 	if(bloomShader == nil) bloomShader = makeShader(bloomSource);
 	if(finalShader == nil) finalShader = makeShader(finalSource);
+	if(addedShader == nil) addedShader = makeShader(finalSource, "#define ADDED\nuniform highp vec4 u_ps2Added[1];\n");
 	if(beforeName == nil) beforeName = Texture::create(nil);
-	if(bloomShader && finalShader && beforeName)
+	if(bloomShader && finalShader && addedShader && beforeName)
 		return 1;
 	closePS2Effects();
 	return 0;
@@ -96,11 +101,12 @@ closePS2Effects(void)
 {
 	if(bloomShader) bloomShader->destroy();
 	if(finalShader) finalShader->destroy();
+	if(addedShader) addedShader->destroy();
 	if(beforeName){
 		beforeName->raster = nil;	// has another owner
 		beforeName->destroy();
 	}
-	bloomShader = finalShader = nil;
+	bloomShader = finalShader = addedShader = nil;
 	beforeName = nil;
 }
 
@@ -167,10 +173,15 @@ drawPS2Final(Raster *picture, Raster *before, const PS2Final *f)
 		u[4][3] = f->trailFactor;
 	}
 	setUniform(u_ps2Final, u);
+	bool32 added = f->addedColour[0] != 0.0f || f->addedColour[1] != 0.0f || f->addedColour[2] != 0.0f;
+	if(added){
+		float32 c[4] = { f->addedColour[0], f->addedColour[1], f->addedColour[2], 0.0f };
+		setUniform(u_ps2Added, c);
+	}
 	beforeName->raster = before ? before : picture;
 	beforeName->filterAddressing = Texture::LINEAR | Texture::CLAMP<<8 | Texture::CLAMP<<12;
 	setTexture(1, beforeName);
-	drawWhole(picture, Texture::LINEAR, finalShader);
+	drawWhole(picture, Texture::LINEAR, added ? addedShader : finalShader);
 	setTexture(1, nil);
 }
 

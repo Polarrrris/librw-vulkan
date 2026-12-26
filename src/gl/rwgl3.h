@@ -258,6 +258,7 @@ struct PS2Final		// layers and trails in one draw
 	struct { float32 x, y, factor; } layers[MAXLAYERS];	// moved by, in parts of the picture; how much of it, 0 to 1
 	float32 colour[3];	// of the layers, 1.0 is the picture's own
 	float32 trailColour[3], trailFactor;
+	float32 addedColour[3];	// after the layers the picture is added to itself in this colour. Black: nothing
 };
 void drawPS2Final(Raster *picture, Raster *before, const PS2Final *effects);	// before: nil without trails
 #endif
