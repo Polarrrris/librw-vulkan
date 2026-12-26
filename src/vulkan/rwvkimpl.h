@@ -55,7 +55,8 @@ struct VkShaderData
 	uint32 inputMask;	// vertex attribute locations read by the VS
 	int32 numTexStages;	// texture sets used (1: tex0, 2: tex0 and tex1)
 	bool generic;		// uniforms in the generic block
-	bool intIndices;	// ATTRIB_INDICES is declared as uvec4, else (not used) as vec4
+	bool intIndices;	// ATTRIB_INDICES is declared as uvec4
+	bool unusedIndices;	// ATTRIB_INDICES is the in_indices of the GL header, a vec4, and not used
 	uint32 blockSize;
 	std::vector<GenericEntry> entries;
 	int32 resolvedUniforms;	// registry size the entries were resolved against

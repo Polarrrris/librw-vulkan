@@ -846,6 +846,7 @@ vkCreateShaders(void)
 		sd->numTexStages = i >= SH_ENV && i <= SH_ENV_FL_NOAT ? 2 : 1;
 		sd->generic = false;
 		sd->intIndices = true;
+		sd->unusedIndices = false;
 		sd->blockSize = 0;
 		sd->resolvedUniforms = 0;
 		Shader *sh = &builtinShaders[i];
@@ -1048,7 +1049,7 @@ struct PipeDesc
 	PipeKey k;
 	VkShaderModule vs, fs;
 	uint32 inputMask;
-	bool intIndices;
+	bool intIndices, unusedIndices;
 	VertexLayout vl;
 	VkRenderPass pass;
 	VkSampleCountFlagBits samples;
@@ -1058,7 +1059,7 @@ static PipeDesc
 describePipeline(const PipeKey &k)
 {
 	VkShaderData *sh = vkGetShaderData(k.shader);
-	return PipeDesc{ k, sh->vs, sh->fs, sh->inputMask, sh->intIndices, vertexLayouts[k.layout],
+	return PipeDesc{ k, sh->vs, sh->fs, sh->inputMask, sh->intIndices, sh->unusedIndices, vertexLayouts[k.layout],
 		k.rt ? vkGlobals.targetPass : vkGlobals.renderPass,
 		k.rt ? VK_SAMPLE_COUNT_1_BIT : vkGlobals.samples };
 }
@@ -1085,8 +1086,8 @@ createPipeline(const PipeDesc &desc)
 		const AttribDesc *a = &vl.attribs[i];
 		if((sh->inputMask & (1<<a->index)) == 0)
 			continue;
-		if(a->index == ATTRIB_INDICES && !sh->intIndices)
-			continue;	// declared as vec4 but not used: zeros from binding 1
+		if(a->index == ATTRIB_INDICES && sh->unusedIndices)
+			continue;	// a vec4 for integer data, but not used: zeros from binding 1. A game's own input at this place is bound like any other
 		attr[numAttr].location = a->index;
 		attr[numAttr].binding = 0;
 		attr[numAttr].format = (VkFormat)a->type;
