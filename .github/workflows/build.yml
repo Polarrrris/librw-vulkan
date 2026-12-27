@@ -1,11 +1,13 @@
 name: Build
+# Every push builds the Vulkan renderer, which the games use. The other platforms of librw: by hand (Actions, Build, Run workflow).
 on:
   pull_request:
   push:
-  release:
-    types: published
+    paths-ignore: ["**.md", "**.MD"]
+  workflow_dispatch:
 jobs:
   build-cmake:
+    if: github.event_name == 'workflow_dispatch'
     name: ${{ matrix.case.name }}
     runs-on: ${{ matrix.case.os }}
     container: ${{ matrix.case.container }}
