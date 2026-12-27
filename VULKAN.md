@@ -85,6 +85,10 @@ deferred destruction, submission and the swapchain. It knows no engine or window
 `vkwarm.h`, also for both: a thread that makes pipelines ahead of the draws that need them and does
 slow writes, and the driver's pipeline cache on disk. Which pipelines are worth making is the renderer's.
 
+`vkgsrules.h`, also for both: the PS2's rules for a draw's alpha test and back faces, and where its picture is in
+the window. `shaders/ps2out.glsl`, for `output.frag` and `ps2.frag`: what its video output does with the picture
+(flicker filter, 16 bit dithering, smoothing). Run `build.sh` and `present.sh` after a change to it.
+
 Data for textures is copied from `Core::stage`'s buffers, by both. Each frame keeps one of 1 MB and
 frees the others it needed once the GPU is done, so loading a level doesn't leave the ring large.
 

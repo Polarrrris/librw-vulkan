@@ -22,6 +22,7 @@
 
 #include "rwvkimpl.h"
 #include "vkcore.h"
+#include "vkgsrules.h"
 
 #define PLUGIN_ID 0
 
@@ -540,14 +541,8 @@ vkGetTransferCmd(bool *isMain)
 static VkRect2D
 pictureRect(void)
 {
-	VkRect2D r = { { 0, 0 }, swapExtent };
-	if(ps2Wanted.aspect > 0.0f){
-		r.extent.width = std::min(swapExtent.width, (uint32)(swapExtent.height*ps2Wanted.aspect + 0.5f));
-		r.extent.height = std::min(swapExtent.height, (uint32)(swapExtent.width/ps2Wanted.aspect + 0.5f));
-		r.offset.x = (swapExtent.width - r.extent.width)/2;
-		r.offset.y = (swapExtent.height - r.extent.height)/2;
-	}
-	return r;
+	const rwvk::GsPicture p = rwvk::gsPicture(swapExtent.width, swapExtent.height, ps2Wanted.aspect);
+	return { { (int32)p.x, (int32)p.y }, { p.width, p.height } };
 }
 
 static void

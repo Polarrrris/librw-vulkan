@@ -119,12 +119,17 @@ void DrawMesh(const RwvkMesh *draw, uint32_t changed)
         VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN};
     if (changed & RWVK_MESH_BLOCK_CHANGED) changedBlocks[0] = changedBlocks[1] = true;
     if (changed & RWVK_MESH_BONES_CHANGED) changedBlocks[1] = true;
-    // The console tests every model's alpha, and only the depth is what the test decides about.
+    // The console tests every model's alpha. Without depth to write there's no test with the player's setting off
+    // either: the shader's reference is the console's, not the game's, and would cut a headlight's faint beam short.
     const RwvkRenderState &now = State();
     uint32_t flags = draw->flags;
+    GsTest test = GS_GAMES_OWN;
     if (ConsoleMath()) {
+        const bool writesDepth = now.depthTest && now.depthWrite;
         flags |= RWVK_MESH_GS;
-        if (ConsoleAlphaTest() && now.blend && now.depthTest && now.depthWrite) flags |= RWVK_MESH_ALPHA_TEST;
+        test = gsAlphaTest(ConsoleAlphaTest() || !writesDepth, now.blend, writesDepth, now.stencil);
+        if (test == GS_SPLIT) flags |= RWVK_MESH_ALPHA_TEST;
+        if (test == GS_WHOLE) flags &= ~uint32_t(RWVK_MESH_ALPHA_TEST);
     }
     const Program *program = MeshProgram(flags);
     ConsoleViewport(ConsoleMath());
@@ -187,11 +192,9 @@ void DrawMesh(const RwvkMesh *draw, uint32_t changed)
                        indexed ? draw->indexCount : draw->vertexCount, false))
         fprintf(stderr, "rwvk: rejected mesh draw\n");
 
-    // The PS2 draws the pixels that fail the alpha test too, and only leaves the depth alone. Those that passed have
-    // written theirs just now, so nearer than the depth is what they left out.
+    // The pixels that fail. Those that passed have written their depth just now, so nearer than it is what they left out.
     const RwvkRenderState before = State();
-    if (!ConsoleAlphaTest() || !(flags & RWVK_MESH_ALPHA_TEST) || !before.blend || !before.depthTest ||
-        !before.depthWrite || (before.depthOp != VK_COMPARE_OP_LESS_OR_EQUAL && before.depthOp != VK_COMPARE_OP_LESS))
+    if (test != GS_SPLIT || (before.depthOp != VK_COMPARE_OP_LESS_OR_EQUAL && before.depthOp != VK_COMPARE_OP_LESS))
         return;
     const Program *rest = MeshProgram(flags & ~uint32_t(RWVK_MESH_ALPHA_TEST));
     if (!rest) return;

@@ -21,6 +21,7 @@
 #include "../ps2/rwps2.h"
 #include "rwvkimpl.h"
 #include "vkborrow.h"
+#include "vkgsrules.h"
 
 #define PLUGIN_ID 0
 
@@ -1680,8 +1681,8 @@ drawPass(VkPrimitiveTopology topo, int32 layout, uint32 count, uint32 first, boo
 	k.noColor = gsDepthOnly;
 	k.cull = rwStateCache.cullmode == CULLBACK ? 1 :
 		rwStateCache.cullmode == CULLFRONT ? 2 : 0;
-	if(vkGsMode() || ps2::haveNativeGeometry)	// the GS can't cull, and PS2 models have faces of both windings
-		k.cull = 0;
+	if(vkGsMode() || ps2::haveNativeGeometry)
+		k.cull = rwvk::gsCull(rwvk::GS_RENDERWARE, k.cull);
 	k.stencil = rwStateCache.stencilenable ? 1 : 0;
 	if(k.stencil){
 		k.sfunc = rwStateCache.stencilfunc;
@@ -1748,12 +1749,10 @@ vkDraw(VkPrimitiveTopology topo, int32 layout, uint32 count, uint32 first, bool 
 {
 	if(!vkBeginRendering())
 		return;
-	// On the PS2 pixels that fail the alpha test are still drawn, they only don't write
-	// depth (AFAIL = FB_ONLY). That takes two draws, unless there's nothing to fail or
-	// no depth is written anyway. The game's own (PC) alpha test isn't used,
-	// unless GSALPHATEST is off.
+	// The game's own (PC) alpha test isn't used in PS2 mode, unless GSALPHATEST is off.
 	gsTest = GSTEST_ALWAYS;
-	if(vkGsMode() && rwStateCache.gsalpha && rwStateCache.alphaTestEnable && rwStateCache.zwrite && !rwStateCache.stencilenable){
+	if(vkGsMode() && rwvk::gsAlphaTest(rwStateCache.gsalpha, rwStateCache.alphaTestEnable, rwStateCache.zwrite,
+	                                   rwStateCache.stencilenable) == rwvk::GS_SPLIT){
 		if(vkFlatDraw){
 			// Text is drawn with its shadow. The split above would put faint pixels of
 			// the shadow over the letters, so do the colours in order, then the depth.

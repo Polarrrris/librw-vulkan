@@ -4,6 +4,7 @@
 // Images keep OpenGL's row order, so counter-clockwise front faces are Vulkan's clockwise ones. Only the swap turns
 // the picture over.
 #pragma once
+#include "../vkgsrules.h"
 #include "../vkmaterial.h"
 #include "../vkpass.h"
 #include "../vkrenderer.h"

@@ -145,17 +145,13 @@ void EndPicture()
     Transition(scene, VK_IMAGE_LAYOUT_GENERAL); // Drawn to, now sampled.
     BeginRendering();
     const Image &back = BackBuffer();
-    float width = float(back.width), height = float(back.height);
-    if (options.aspect > 0) {
-        if (width > height * options.aspect) width = floorf(height * options.aspect + 0.5f);
-        else height = floorf(width / options.aspect + 0.5f);
-    }
+    const GsPicture picture = gsPicture(back.width, back.height, options.aspect);
     // The depth is the last frame's.
     const float black[4] = {0, 0, 0, 1};
     rwvkClearTarget(Cmd(), {back.width, back.height}, NULL, black, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 1, 0);
     const uint32_t flags = (options.flicker ? FLICKER : 0) | (options.colors16 ? COLORS16 : 0) | (options.hard ? HARD : 0);
     if (const VkPipeline pipeline = Output(flags)) {
-        const VkViewport viewport = {floorf((back.width - width) / 2), floorf((back.height - height) / 2), width, height, 0, 1};
+        const VkViewport viewport = {float(picture.x), float(picture.y), float(picture.width), float(picture.height), 0, 1};
         const VkRect2D scissor = {{0, 0}, {back.width, back.height}};
         vkCmdSetViewport(Cmd(), 0, 1, &viewport);
         vkCmdSetScissor(Cmd(), 0, 1, &scissor);

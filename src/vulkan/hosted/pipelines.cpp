@@ -139,8 +139,8 @@ void SetDynamicState(VkCommandBuffer cmd)
         d.shift[0] = 0.5f;
         d.shift[1] = -0.5f;
     }
-    // The console draws both sides of everything.
-    d.cull = state.cullDisabled || ConsoleMath() ? 0 : VkCullModeFlags(state.cullMode);
+    d.cull = state.cullDisabled ? 0 : VkCullModeFlags(state.cullMode);
+    if (ConsoleMath()) d.cull = gsCull(GS_SAN_ANDREAS, d.cull);
     d.front = state.winding ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE;
     const Image &color = TargetColor();
     rwvkDynamic(cmd, {color.width, color.height}, &d);
