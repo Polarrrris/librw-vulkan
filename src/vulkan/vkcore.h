@@ -99,7 +99,9 @@ struct Core
 	void freeGarbage(CoreFrame *f);
 	VkResult beginCmd(VkCommandBuffer cmd);
 	// The first command buffers run first. acquired: waits for the swapchain image at this stage.
-	VkResult submit(const VkCommandBuffer *cmds, uint32_t numCmds, VkPipelineStageFlags acquired, VkSemaphore signal);
+	// copyWait: one more to wait for, before copies. signal2: one more to signal.
+	VkResult submit(const VkCommandBuffer *cmds, uint32_t numCmds, VkPipelineStageFlags acquired, VkSemaphore signal,
+		VkSemaphore copyWait = VK_NULL_HANDLE, VkSemaphore signal2 = VK_NULL_HANDLE);
 
 	// Coherent and mapped
 	VkResult createBuffer(VkDeviceSize size, VkBufferUsageFlags usage, bool readback, CoreBuffer *out);

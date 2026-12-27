@@ -143,6 +143,16 @@ effect is, the player which are drawn (`setPS2Effects`):
 | `PS2FX_LAYERS` | the picture over itself, softer and in the colour of the hour: `drawPS2Final` |
 | `PS2FX_TRAILS` | a part of the picture before stays: in the same draw |
 
+### Second screen
+
+`src/vulkan/vksecond.cpp`: for handhelds with two panels. Off unless `RW_VK_SECOND_SCREEN` is set, then nothing is made and
+a frame is submitted as before. What is on it is the game's business: it draws into a camera texture.
+
+| Function | Effect |
+|---|---|
+| `secondScreenSize` | size of the second screen; the first call opens it. False: there is none, or it isn't wanted |
+| `showSecondScreen` | this texture is copied to the second screen with the frame. The game never waits for it: while the screen is busy, a picture is left out |
+
 ### Environment variables
 
 | Variable | Effect |
@@ -158,6 +168,7 @@ effect is, the player which are drawn (`setPS2Effects`):
 | `RW_VK_ASTC_DIRECT=0` | always loads textures through RGBA8 |
 | `RW_VK_NO_BC=1` | as if the GPU had no BC formats. With `RW_VK_ASTC_TEST=1`, prepares the ASTC cache of such a device on a PC |
 | `RW_VK_WARM=0` | no background thread: recorded pipelines are created at startup, the list isn't used |
+| `RW_VK_SECOND_SCREEN=1` | a second screen: a window on the first display that the game is not on. `headless`: a headless surface, for drivers that know no display |
 | `RW_VK_PS2=1` | turns PS2 mode on |
 | `RW_VK_PS2_RES=WxH` | size of its frame buffer; `native` is the size of the window |
 | `RW_VK_PS2_FLICKER=0` | no blending of neighbouring lines |

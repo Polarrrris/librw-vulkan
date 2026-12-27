@@ -65,6 +65,12 @@ static struct {
 	const char *winTitle;
 } win;
 
+SDL_Window*
+vkGameWindow(void)
+{
+	return win.window;
+}
+
 static void
 addVideoMode(int displayIndex, int modeIndex)
 {
@@ -470,8 +476,12 @@ submitCmds(bool endOfFrame, bool present)
 		cmds[numCmds++] = up;
 		uploadRecording = false;
 	}
+	VkSemaphore secondWait = VK_NULL_HANDLE, secondReady = VK_NULL_HANDLE;
+	bool second = false;
 	if(cmdRecording){
 		endPass(endOfFrame);
+		if(endOfFrame && present)
+			second = vkRecordSecond(f->cmd, curFrame, &secondWait, &secondReady);
 		VKCHECK(vkEndCommandBuffer(f->cmd));
 		cmds[numCmds++] = f->cmd;
 		cmdRecording = false;
@@ -482,7 +492,9 @@ submitCmds(bool endOfFrame, bool present)
 	acquireWaited |= acquired;
 	VKCHECK(core.submit(cmds, numCmds,
 		acquired ? VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT : 0,
-		doPresent ? core.display.ready[curImage] : VK_NULL_HANDLE));
+		doPresent ? core.display.ready[curImage] : VK_NULL_HANDLE, secondWait, secondReady));
+	if(second)
+		vkPresentSecond();
 
 	if(doPresent){
 		breakLastFrame = breakThisFrame;
@@ -1824,6 +1836,11 @@ startVulkan(void)
 	SDL_Vulkan_GetInstanceExtensions(w, &numExt, nil);
 	std::vector<const char*> exts(numExt);
 	SDL_Vulkan_GetInstanceExtensions(w, &numExt, exts.data());
+	if(const char *second = vkSecondExtension()){
+		bool there = false;
+		for(const char *e : exts) there |= strcmp(e, second) == 0;
+		if(!there) exts.push_back(second);
+	}
 	std::vector<const char*> layers;
 	const char *val = getenv("RW_VK_VALIDATE");
 	if(val && atoi(val)){
@@ -2192,6 +2209,7 @@ static int
 stopVulkan(void)
 {
 	VkDevice dev = vkGlobals.device;
+	vkCloseSecond();
 	destroySwapchainResources();
 	vmaDestroyBuffer(vkGlobals.allocator, vkGlobals.dummyVbuf, vkGlobals.dummyValloc);
 	core.close();

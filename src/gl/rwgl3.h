@@ -229,6 +229,11 @@ void setPS2OutputOnly(bool32 only);
 void setPS2Menu(bool32 menu);
 // The rest of this frame is a sharp overlay (HUD), as large as the picture in the window
 void beginPS2Overlay(void);
+// A second screen (vksecond.cpp), only with RW_VK_SECOND_SCREEN and a device that has one. The size is that of the screen,
+// 0: there is none. The picture is a camera texture, drawn before the frame is shown and shown with it, unless the
+// screen is still busy with older ones
+bool32 secondScreenSize(int32 *width, int32 *height);
+void showSecondScreen(Raster *raster);
 // PS2 effects over the finished picture (vkps2fx.cpp), with or without the mode above. The game calculates how strong
 // each one is and asks getPS2Effects what the player wants to have; each costs a slow graphics chip time.
 enum

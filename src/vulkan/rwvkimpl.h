@@ -34,6 +34,14 @@ enum ShaderId {
 	SH_NUM
 };
 
+// the second screen, vksecond.cpp
+struct SDL_Window *vkGameWindow(void);
+const char *vkSecondExtension(void);
+void vkCloseSecond(void);
+void vkForgetSecond(Raster *raster);
+bool vkRecordSecond(VkCommandBuffer cmd, int32 slot, VkSemaphore *wait, VkSemaphore *signal);
+void vkPresentSecond(void);
+
 enum { VK_MAX_SHADERS = 128 };	// shader ids fit in 7 bits of the pipeline key
 
 // Uniforms of a runtime compiled (GL style) shader live in one block at set 0

@@ -117,21 +117,28 @@ Core::beginCmd(VkCommandBuffer cmd)
 }
 
 VkResult
-Core::submit(const VkCommandBuffer *cmds, uint32_t numCmds, VkPipelineStageFlags acquired, VkSemaphore signal)
+Core::submit(const VkCommandBuffer *cmds, uint32_t numCmds, VkPipelineStageFlags acquired, VkSemaphore signal,
+	VkSemaphore copyWait, VkSemaphore signal2)
 {
 	VkSubmitInfo si = {};
 	si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
 	si.commandBufferCount = numCmds;
 	si.pCommandBuffers = cmds;
+	VkSemaphore waits[2], signals[2];
+	VkPipelineStageFlags stages[2];
 	if(acquired){
-		si.waitSemaphoreCount = 1;
-		si.pWaitSemaphores = &frame->acquireSem;
-		si.pWaitDstStageMask = &acquired;
+		waits[si.waitSemaphoreCount] = frame->acquireSem;
+		stages[si.waitSemaphoreCount++] = acquired;
 	}
-	if(signal){
-		si.signalSemaphoreCount = 1;
-		si.pSignalSemaphores = &signal;
+	if(copyWait){
+		waits[si.waitSemaphoreCount] = copyWait;
+		stages[si.waitSemaphoreCount++] = VK_PIPELINE_STAGE_TRANSFER_BIT;
 	}
+	if(signal) signals[si.signalSemaphoreCount++] = signal;
+	if(signal2) signals[si.signalSemaphoreCount++] = signal2;
+	si.pWaitSemaphores = waits;
+	si.pWaitDstStageMask = stages;
+	si.pSignalSemaphores = signals;
 	VkResult r = vkQueueSubmit(queue, 1, &si, frame->fence);
 	if(r == VK_SUCCESS)
 		frame->submitted = true;

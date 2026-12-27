@@ -996,6 +996,7 @@ destroyNativeRaster(void *object, int32 offset, int32)
 	Raster *raster = (Raster*)object;
 	Gl3Raster *natras = PLUGINOFFSET(Gl3Raster, object, offset);
 	evictRaster(raster);
+	vkForgetSecond(raster);
 	if(natras->vk){
 		destroyImage(natras->vk);
 		natras->vk = nil;
