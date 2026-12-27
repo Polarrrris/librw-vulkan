@@ -14,8 +14,6 @@ runs the classic GTA games on Linux, from desktop PCs to cheap ARM handhelds.
 
 On an R36S (RK3326, Mali-G31), GTA III gameplay goes from about 24 fps with OpenGL ES to about 60 fps with Vulkan.
 
-[繁體中文](#繁體中文)
-
 ## Games that use it
 
 | Game | Source | PortMaster package |
@@ -68,15 +66,3 @@ and Xbox; not all pre-instanced PS2 DFFs work, and BSP isn't supported. Its own 
 librw is by [aap](https://github.com/aap/librw) and its contributors. [MIT license](LICENSE), like the original.
 Bundled: ARM's [astc-encoder](https://github.com/ARM-software/astc-encoder) (Apache 2.0) and AMD's
 [Vulkan Memory Allocator](https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator) (MIT).
-
-## 繁體中文
-
-librw-vulkan 是 [librw](https://github.com/aap/librw)(RenderWare 的開源重新實現)加上 **Vulkan** 渲染器,用來在 Linux 電腦和
-ARM 掌機上運行經典 GTA。
-
-- 直接取代 librw 的 GL3 平台,API 不變,原本為 OpenGL 寫的代碼不用改
-- 照顧低階 GPU:沒有 DXT 的 GPU 會把紋理轉成 ASTC,管線由背景執行緒提前建好,管線、著色器和紋理都有磁碟快取
-- 可選的 PS2 模式:640x448 畫面、PS2 的顏色運算與 alpha 測試、抗閃爍濾鏡
-- 在 R36S(Mali-G31)上,GTA III 遊戲中從 OpenGL ES 的約 24 fps 提升到約 60 fps
-
-想玩遊戲請到[上面表格](#games-that-use-it)裡的倉庫;這裡只有渲染庫,不含任何遊戲檔案。
